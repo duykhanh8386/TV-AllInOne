@@ -1,0 +1,446 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+import src.all_in_one_pipeline as aio_mod
+from src.all_in_one_pipeline import (
+    AllInOnePipelineController,
+    PIPELINE_MANIFEST_NAME,
+    is_auto_seo_eligible,
+)
+from src.module.upload_video_module import VideoProcessingResult, VideoProcessingState
+from src.muse_cookie_engine import MuseCookieAccountStore
+
+
+class MemoryStorage:
+    def __init__(self):
+        self.data = {}
+
+    def save_state(self, key, value):
+        self.data[key] = json.loads(json.dumps(value))
+        return True
+
+    def load_state(self, key):
+        raw = self.data.get(key)
+        return json.loads(json.dumps(raw)) if raw is not None else None
+
+
+def _make_channel(channel_id="UC_TEST_CHANNEL_00000001", name="Test Channel", overlay_png=""):
+    return types.SimpleNamespace(
+        id=channel_id,
+        name=name,
+        overlay_png=overlay_png,
+        cookies=[],
+        sapisidhash="",
+        delegated_session_id="",
+    )
+
+
+def _setup_mp3_folder(tmp_path: Path, filenames=("Bai Hat 01.mp3",)) -> Path:
+    mp3_dir = tmp_path / "mp3s"
+    mp3_dir.mkdir(parents=True, exist_ok=True)
+    for fn in filenames:
+        (mp3_dir / fn).write_bytes(b"ID3_FAKE_MP3" * 100)
+    return mp3_dir
+
+
+class AllInOnePipelineTests(unittest.TestCase):
+    def test_full_add_audio_flow_and_auto_seo_reuses_thumb_without_redraw(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = MemoryStorage()
+            muse_store = MuseCookieAccountStore(tmp_path / "muse.json")
+            mp3_dir = _setup_mp3_folder(tmp_path, ("Calm River.mp3",))
+            events = {"ref_calls": 0, "gpt_calls": 0, "muse_calls": 0, "mux_kwargs": [], "seo_publishes": []}
+
+            class FakeRefBrowser:
+                def find(self, query, *, source_title="", duration_seconds=None, exclude_ids=()):
+                    events["ref_calls"] += 1
+                    return {
+                        "video_id": "refVid00001",
+                        "url": "https://www.youtube.com/watch?v=refVid00001",
+                        "title": "Calm River SEO Title",
+                        "description": "Calm River Description",
+                        "thumbnail": "https://i.ytimg.com/vi/refVid00001/maxresdefault.jpg",
+                        "selection_label": "Duration match",
+                    }
+
+                def close(self):
+                    pass
+
+            class FakeImageGen:
+                def __init__(self, session_text=""):
+                    pass
+
+                def ensure_ready(self, **kwargs):
+                    return True
+
+                def generate(self, ref_path, prompt, ref, out_base, **kwargs):
+                    events["gpt_calls"] += 1
+                    p = Path(out_base + ".png")
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"FAKE_GENERATED_IMG")
+                    return str(p)
+
+                def close(self):
+                    pass
+
+            class FakeMuseGen:
+                def generate_video(self, image_path, output_path, prompt, **kwargs):
+                    events["muse_calls"] += 1
+                    self.assert_outer_stem = Path(image_path).stem
+                    out = Path(output_path)
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(b"FAKE_MUSE_MP4")
+                    return out
+
+                def close(self):
+                    pass
+
+            class FakeThumbBrowser:
+                def publish(self, channel_id, video_id, thumb_path, reference, publish_at, **kwargs):
+                    events["seo_publishes"].append(
+                        {
+                            "channel_id": channel_id,
+                            "video_id": video_id,
+                            "thumb_path": thumb_path,
+                            "title": reference["title"],
+                            "publish_at": publish_at,
+                        }
+                    )
+                    return {
+                        "verified": True,
+                        "playlist_id": "PL001",
+                        "video_id": video_id,
+                        "channel_id": channel_id,
+                        "publish_at": publish_at,
+                    }
+
+            fake_upload = types.SimpleNamespace(
+                upload=lambda **kw: {"frontend_upload_id": "fup1", "scotty_resource_id": "sc1"},
+                create_video=lambda **kw: "vid_new_001",
+                get_processing_status=lambda cid, vid: VideoProcessingResult(state=VideoProcessingState.PROCESSED),
+                _get_video_info=lambda **kw: types.SimpleNamespace(id="vid_new_001", duration_ms=120000, audio_language="en"),
+            )
+            fake_audio = types.SimpleNamespace(add=lambda **kw: 200, get_original_audio_language=lambda vid, cid: "en")
+            fake_list = types.SimpleNamespace(list_all_videos=lambda cid, **kw: ([], None))
+
+            def fake_norm(src, dst):
+                Path(dst).write_bytes(b"NORM_JPG")
+                return dst
+
+            def fake_j2p(src, dst):
+                Path(dst).write_bytes(b"NORM_PNG")
+                return dst
+
+            def fake_mux(**kwargs):
+                events["mux_kwargs"].append(kwargs)
+                Path(kwargs["video_out"]).write_bytes(b"FINAL_MP4")
+
+            ctrl = AllInOnePipelineController(
+                storage=storage,
+                muse_store=muse_store,
+                reference_factory=FakeRefBrowser,
+                image_factory=FakeImageGen,
+                muse_factory=lambda headless: FakeMuseGen(),
+                thumbnail_factory=FakeThumbBrowser,
+                upload_module=fake_upload,
+                audio_module=fake_audio,
+                list_module=fake_list,
+                channel_lookup=lambda cid: _make_channel(cid, name="My Sleep Channel", overlay_png=""),
+                duration_probe=lambda p: 180.0,
+                download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"REF"), dst)[1],
+                normalize_thumb_fn=fake_norm,
+                jpg_to_png_fn=fake_j2p,
+                intermittent_audio_fn=lambda **kw: (Path(kw["audio_out"]).write_bytes(b"AUD"), 180.0)[1],
+                mux_fn=fake_mux,
+                multiply_audio_fn=lambda **kw: Path(kw["output_file"]).write_bytes(b"MP3"),
+                processing_poll_interval=0.0,
+            )
+            ctrl.change_settings(
+                channel_id="UC_TEST_CHANNEL_00000001",
+                mp3_folder=str(mp3_dir),
+                flow_mode="add_audio_flow",
+                auto_seo_enabled=True,
+                start_date="2030-01-10",
+                hour="18:00",
+            )
+            ctrl.scan_mp3_folder()
+            ctrl.start("full", wait=True)
+
+            snap = ctrl.snapshot()
+            item = snap["items"][0]
+            self.assertEqual(item["status"], "successful")
+            self.assertEqual(item["steps"]["find_seo"], "successful")
+            self.assertEqual(item["steps"]["redraw_thumb"], "successful")
+            self.assertEqual(item["steps"]["muse_video"], "successful")
+            self.assertEqual(item["steps"]["add_audio"], "successful")
+            self.assertEqual(item["steps"]["add_description"], "successful")
+            self.assertEqual(item["steps"]["auto_seo"], "successful")
+            self.assertEqual(events["gpt_calls"], 1)
+            self.assertEqual(events["muse_calls"], 1)
+            self.assertEqual(len(events["seo_publishes"]), 1)
+            self.assertEqual(events["seo_publishes"][0]["thumb_path"], item["studio_thumbnail_path"])
+            self.assertTrue(events["mux_kwargs"][0]["loop_transition"])
+            self.assertEqual(events["mux_kwargs"][0]["channel_name"], "My Sleep Channel")
+            self.assertTrue((mp3_dir / "all_in_one_images" / PIPELINE_MANIFEST_NAME).is_file())
+
+            # Resuming with storage reloaded does NOT redo completed stages
+            ctrl2 = AllInOnePipelineController(
+                storage=storage,
+                muse_store=muse_store,
+                reference_factory=FakeRefBrowser,
+                image_factory=FakeImageGen,
+                muse_factory=lambda headless: FakeMuseGen(),
+                thumbnail_factory=FakeThumbBrowser,
+                upload_module=fake_upload,
+                audio_module=fake_audio,
+                list_module=fake_list,
+                channel_lookup=lambda cid: _make_channel(cid, name="My Sleep Channel"),
+            )
+            ctrl2.set_selected({"Calm River"})
+            ctrl2.start("full", wait=True)
+            self.assertEqual(events["ref_calls"], 1)
+            self.assertEqual(events["gpt_calls"], 1)
+            self.assertEqual(events["muse_calls"], 1)
+            self.assertEqual(len(events["seo_publishes"]), 1)
+
+    def test_auto_seo_eligibility_matrix(self):
+        cases = [
+            ("successful", "unsuccessful", True),
+            ("unsuccessful", "successful", True),
+            ("unsuccessful", "unsuccessful", False),
+        ]
+        for add_audio_status, add_desc_status, expected_seo_run in cases:
+            with self.subTest(add_audio=add_audio_status, add_desc=add_desc_status):
+                ok, _ = is_auto_seo_eligible(
+                    {"steps": {"add_audio": add_audio_status, "add_description": add_desc_status}}
+                )
+                self.assertIs(ok, expected_seo_run)
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    storage = MemoryStorage()
+                    mp3_dir = _setup_mp3_folder(tmp_path, ("Track One.mp3",))
+                    seo_calls = []
+
+                    class FakeAudio:
+                        def add(self, **kw):
+                            if kw.get("audio_content_type") == "descriptive":
+                                if add_desc_status != "successful":
+                                    raise RuntimeError("desc failed")
+                                return 200
+                            if add_audio_status != "successful":
+                                raise RuntimeError("audio failed")
+                            return 200
+
+                        def get_original_audio_language(self, vid, cid):
+                            return "en"
+
+                    class FakeThumb:
+                        def publish(self, *args, **kwargs):
+                            seo_calls.append(args)
+                            return {"verified": True, "playlist_id": "PL1"}
+
+                    fake_upload = types.SimpleNamespace(
+                        upload=lambda **kw: {"frontend_upload_id": "f1", "scotty_resource_id": "s1"},
+                        create_video=lambda **kw: "vid_123",
+                        get_processing_status=lambda cid, vid: VideoProcessingResult(state=VideoProcessingState.PROCESSED),
+                        _get_video_info=lambda **kw: types.SimpleNamespace(id="vid_123", duration_ms=90000, audio_language="en"),
+                    )
+
+                    ctrl = AllInOnePipelineController(
+                        storage=storage,
+                        muse_store=MuseCookieAccountStore(tmp_path / "muse.json"),
+                        reference_factory=lambda: types.SimpleNamespace(
+                            find=lambda *a, **kw: {
+                                "video_id": "ref1",
+                                "title": "Ref Title",
+                                "description": "Ref Desc",
+                                "thumbnail": "https://i.ytimg.com/vi/ref1/hqdefault.jpg",
+                            },
+                            close=lambda: None,
+                        ),
+                        image_factory=lambda s: types.SimpleNamespace(
+                            ensure_ready=lambda **kw: True,
+                            generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
+                            close=lambda: None,
+                        ),
+                        muse_factory=lambda h: types.SimpleNamespace(
+                            generate_video=lambda img, out, pr, **kw: (
+                                Path(out).parent.mkdir(parents=True, exist_ok=True),
+                                Path(out).write_bytes(b"V"),
+                                Path(out),
+                            )[2],
+                            close=lambda: None,
+                        ),
+                        thumbnail_factory=FakeThumb,
+                        upload_module=fake_upload,
+                        audio_module=FakeAudio(),
+                        list_module=types.SimpleNamespace(list_all_videos=lambda cid, **kw: ([], None)),
+                        channel_lookup=lambda cid: _make_channel(cid),
+                        duration_probe=lambda p: 90.0,
+                        download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"R"), dst)[1],
+                        normalize_thumb_fn=lambda s, d: (Path(d).write_bytes(b"J"), d)[1],
+                        jpg_to_png_fn=lambda s, d: (Path(d).write_bytes(b"P"), d)[1],
+                        intermittent_audio_fn=lambda **kw: (Path(kw["audio_out"]).write_bytes(b"A"), 90.0)[1],
+                        mux_fn=lambda **kw: Path(kw["video_out"]).write_bytes(b"M"),
+                        multiply_audio_fn=lambda **kw: Path(kw["output_file"]).write_bytes(b"X"),
+                        processing_poll_interval=0.0,
+                    )
+                    orig_sleep = aio_mod.time.sleep
+                    aio_mod.time.sleep = lambda _s: None
+                    try:
+                        ctrl.change_settings(
+                            channel_id="UC_TEST_CHANNEL_00000001",
+                            mp3_folder=str(mp3_dir),
+                            flow_mode="add_audio_flow",
+                            auto_seo_enabled=True,
+                            start_date="2030-01-10",
+                            hour="18:00",
+                        )
+                        ctrl.scan_mp3_folder()
+                        ctrl.start("full", wait=True)
+                    finally:
+                        aio_mod.time.sleep = orig_sleep
+
+                    item = ctrl.snapshot()["items"][0]
+                    self.assertEqual(len(seo_calls), 1 if expected_seo_run else 0)
+                    if expected_seo_run:
+                        self.assertEqual(item["steps"]["auto_seo"], "successful")
+                        self.assertEqual(item["status"], "successful")
+                    else:
+                        self.assertEqual(item["steps"]["auto_seo"], "skipped")
+                        self.assertEqual(item["status"], "error")
+
+    def test_auto_seo_toggle_off_skips_seo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = MemoryStorage()
+            mp3_dir = _setup_mp3_folder(tmp_path, ("Disabled SEO.mp3",))
+            seo_calls = []
+
+            ctrl = AllInOnePipelineController(
+                storage=storage,
+                muse_store=MuseCookieAccountStore(tmp_path / "muse.json"),
+                reference_factory=lambda: types.SimpleNamespace(
+                    find=lambda *a, **kw: {"video_id": "r1", "title": "T", "description": "D", "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg"},
+                    close=lambda: None,
+                ),
+                image_factory=lambda s: types.SimpleNamespace(
+                    ensure_ready=lambda **kw: True,
+                    generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
+                    close=lambda: None,
+                ),
+                muse_factory=lambda h: types.SimpleNamespace(
+                    generate_video=lambda img, out, pr, **kw: (Path(out).parent.mkdir(parents=True, exist_ok=True), Path(out).write_bytes(b"V"), Path(out))[2],
+                    close=lambda: None,
+                ),
+                thumbnail_factory=lambda: types.SimpleNamespace(publish=lambda *a, **kw: seo_calls.append(a)),
+                upload_module=types.SimpleNamespace(
+                    upload=lambda **kw: {"frontend_upload_id": "f1", "scotty_resource_id": "s1"},
+                    create_video=lambda **kw: "vid_1",
+                    get_processing_status=lambda cid, vid: VideoProcessingResult(state=VideoProcessingState.PROCESSED),
+                    _get_video_info=lambda **kw: types.SimpleNamespace(id="vid_1", duration_ms=90000, audio_language="en"),
+                ),
+                audio_module=types.SimpleNamespace(add=lambda **kw: 200, get_original_audio_language=lambda vid, cid: "en"),
+                list_module=types.SimpleNamespace(list_all_videos=lambda cid, **kw: ([], None)),
+                channel_lookup=lambda cid: _make_channel(cid),
+                duration_probe=lambda p: 90.0,
+                download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"R"), dst)[1],
+                normalize_thumb_fn=lambda s, d: (Path(d).write_bytes(b"J"), d)[1],
+                jpg_to_png_fn=lambda s, d: (Path(d).write_bytes(b"P"), d)[1],
+                intermittent_audio_fn=lambda **kw: (Path(kw["audio_out"]).write_bytes(b"A"), 90.0)[1],
+                mux_fn=lambda **kw: Path(kw["video_out"]).write_bytes(b"M"),
+                multiply_audio_fn=lambda **kw: Path(kw["output_file"]).write_bytes(b"X"),
+                processing_poll_interval=0.0,
+            )
+            ctrl.change_settings(
+                channel_id="UC_TEST_CHANNEL_00000001",
+                mp3_folder=str(mp3_dir),
+                flow_mode="add_audio_flow",
+                auto_seo_enabled=False,
+            )
+            ctrl.scan_mp3_folder()
+            ctrl.start("full", wait=True)
+
+            item = ctrl.snapshot()["items"][0]
+            self.assertEqual(item["status"], "successful")
+            self.assertEqual(item["steps"]["auto_seo"], "skipped")
+            self.assertEqual(seo_calls, [])
+
+    def test_delete_back_flow_runs_with_shift_d_and_stops_without_seo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = MemoryStorage()
+            mp3_dir = _setup_mp3_folder(tmp_path, ("Delete Song.mp3",))
+            deleted = []
+            seo_calls = []
+            mux_calls = []
+
+            ctrl = AllInOnePipelineController(
+                storage=storage,
+                muse_store=MuseCookieAccountStore(tmp_path / "muse.json"),
+                reference_factory=lambda: types.SimpleNamespace(
+                    find=lambda *a, **kw: {"video_id": "r1", "title": "T", "description": "D", "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg"},
+                    close=lambda: None,
+                ),
+                image_factory=lambda s: types.SimpleNamespace(
+                    ensure_ready=lambda **kw: True,
+                    generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
+                    close=lambda: None,
+                ),
+                muse_factory=lambda h: types.SimpleNamespace(
+                    generate_video=lambda img, out, pr, **kw: (Path(out).parent.mkdir(parents=True, exist_ok=True), Path(out).write_bytes(b"V"), Path(out))[2],
+                    close=lambda: None,
+                ),
+                thumbnail_factory=lambda: types.SimpleNamespace(publish=lambda *a, **kw: seo_calls.append(a)),
+                upload_module=types.SimpleNamespace(
+                    upload=lambda **kw: {"frontend_upload_id": "f1", "scotty_resource_id": "s1"},
+                    create_video=lambda **kw: "vid_del_1",
+                ),
+                list_module=types.SimpleNamespace(
+                    get_copyright_statuses=lambda cid, vids: {"vid_del_1": "UPLOAD_CHECKS_DATA_COPYRIGHT_STATUS_COMPLETED"},
+                ),
+                delete_module=types.SimpleNamespace(
+                    delete=lambda vid, cid: (deleted.append((vid, cid)), 200)[1],
+                ),
+                channel_lookup=lambda cid: _make_channel(cid),
+                duration_probe=lambda p: 150.0,
+                download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"R"), dst)[1],
+                normalize_thumb_fn=lambda s, d: (Path(d).write_bytes(b"J"), d)[1],
+                jpg_to_png_fn=lambda s, d: (Path(d).write_bytes(b"P"), d)[1],
+                mux_fn=lambda **kw: (mux_calls.append(kw), Path(kw["video_out"]).write_bytes(b"M"))[1],
+                copyright_poll_interval=0.0,
+            )
+            ctrl.change_settings(
+                channel_id="UC_TEST_CHANNEL_00000001",
+                mp3_folder=str(mp3_dir),
+                flow_mode="delete_back_flow",
+                auto_seo_enabled=True,
+            )
+            ctrl.scan_mp3_folder()
+            ctrl.start("full", wait=True)
+
+            item = ctrl.snapshot()["items"][0]
+            self.assertEqual(item["status"], "successful")
+            self.assertEqual(item["steps"]["delete_back"], "successful")
+            self.assertEqual(item["steps"]["auto_seo"], "skipped")
+            self.assertEqual(deleted, [("vid_del_1", "UC_TEST_CHANNEL_00000001")])
+            self.assertEqual(seo_calls, [])
+            self.assertTrue(mux_calls[0]["loop_transition"])
+            self.assertTrue(mux_calls[0]["audio_file"].endswith("Delete Song.mp3"))
+
+    def test_standalone_flows_default_name_match_and_shift_d_true(self):
+        add_text = Path("web/components/add_audio_flow.py").read_text(encoding="utf-8")
+        del_text = Path("web/components/delete_back_flow.py").read_text(encoding="utf-8")
+        self.assertIn('{"loop_transition": True, "match_music_by_name": True, "audio_language": "en"}', add_text)
+        self.assertIn('{"loop_transition": True, "match_music_by_name": True}', del_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
