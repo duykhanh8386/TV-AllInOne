@@ -710,16 +710,6 @@ def create_drawer():
                 ui.label("Tác vụ").classes("app-nav-label")
                 with nav_item("/audio/add", "Xóa & thêm audio", "o_library_music"):
                     pass
-                with nav_item("/audio/remove", "Xóa audio", "o_layers_clear"):
-                    pass
-                with nav_item("/audio/add-only", "Thêm audio", "o_add_circle_outline"):
-                    pass
-                with nav_item("/videos/titles", "Ghép & đổi tiêu đề", "o_drive_file_rename_outline"):
-                    pass
-                with nav_item("/videos/publishing", "SEO, thumbnail & lên lịch", "o_event_available"):
-                    pass
-                with nav_item("/reup/delete-video", "Xóa - Back", "o_delete_sweep"):
-                    pass
 
                 ui.label("Quy trình").classes("app-nav-label")
                 with nav_item("/audio/flow", "Thêm audio flow", "o_account_tree"):

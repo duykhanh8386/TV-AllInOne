@@ -30,8 +30,107 @@ class TvAllInOneIsolationTests(unittest.TestCase):
         import web.views  # noqa: F401
         from src.route_manager import router
 
-        for expected in ("/all-in-one", "/studio", "/audio/flow", "/reup/delete-back-flow", "/videos/publishing"):
-            self.assertIn(expected, router.routes)
+        expected_routes = {
+            "/all-in-one",
+            "/studio",
+            "/auth",
+            "/audio/add",
+            "/audio/flow",
+            "/reup/delete-back-flow",
+        }
+        removed_routes = {
+            "/audio/remove",
+            "/audio/add-only",
+            "/videos/titles",
+            "/videos/publishing",
+            "/reup/delete-video",
+        }
+        self.assertEqual(set(router.routes), expected_routes)
+        for excluded in removed_routes:
+            self.assertNotIn(excluded, router.routes)
+
+    def test_all_in_one_page_renders_without_error(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from nicegui import Client, ui
+        from nicegui.page import page
+
+        from src.all_in_one_pipeline import AllInOnePipelineController
+        from src.muse_cookie_engine import MuseCookieAccountStore
+        from src.phoma_image_generator import IMAGE_MODELS
+        import web.components.all_in_one as all_in_one_comp
+
+        class MemoryStorage:
+            def __init__(self):
+                self.data = {}
+
+            def save_state(self, key, value):
+                self.data[key] = value
+                return True
+
+            def load_state(self, key):
+                return self.data.get(key)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            controller = AllInOnePipelineController(
+                storage=MemoryStorage(),
+                muse_store=MuseCookieAccountStore(Path(tmp) / "muse.json"),
+            )
+            client = Client(page("/all-in-one"), request=None)
+            self.addCleanup(client.delete)
+            with (
+                patch.object(all_in_one_comp, "get_channels_info", return_value=[]),
+                patch.object(all_in_one_comp, "get_all_in_one_controller", return_value=controller),
+                patch.object(all_in_one_comp.ui, "timer"),
+                client,
+            ):
+                all_in_one_comp.create_all_in_one_page()
+            model_select = next(
+                el for el in client.elements.values()
+                if isinstance(el, ui.select) and el._props.get("label") == "Model vẽ ảnh ChatGPT"
+            )
+            self.assertEqual(model_select.options, list(IMAGE_MODELS))
+
+    def test_drawer_only_shows_core_and_requested_tuat_flows(self):
+        from unittest.mock import patch
+
+        from nicegui import Client, ui
+        from nicegui.page import page
+
+        import web.components.drawer as drawer_comp
+
+        client = Client(page("/studio"), request=None)
+        self.addCleanup(client.delete)
+        with (
+            patch.object(drawer_comp, "get_channel_refresh_alerts", return_value={}),
+            patch.object(drawer_comp, "get_audio_recovery_runtime_status", return_value={"active": False, "enabled": True, "monitor_running": False}),
+            patch.object(drawer_comp, "create_update_control"),
+            patch.object(drawer_comp.ui, "timer"),
+            client,
+        ):
+            drawer_comp.create_drawer()
+        labels = {
+            el.text for el in client.elements.values()
+            if isinstance(el, ui.label) and el.text
+        }
+        for required in (
+            "Tài khoản & kênh",
+            "Auto Pipeline (All-in-One)",
+            "Xóa & thêm audio",
+            "Thêm audio flow",
+            "Xóa Back flow",
+        ):
+            self.assertIn(required, labels)
+        for hidden in (
+            "Xóa audio",
+            "Thêm audio",
+            "Ghép & đổi tiêu đề",
+            "SEO, thumbnail & lên lịch",
+            "Xóa - Back",
+        ):
+            self.assertNotIn(hidden, labels)
 
 
 if __name__ == "__main__":

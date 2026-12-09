@@ -1875,23 +1875,22 @@ class AudioTaskModeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AudioTaskRouteTests(unittest.TestCase):
-    def test_all_three_task_routes_remain_available(self):
+    def test_only_kept_audio_routes_remain_available(self):
         from web.views import audio as views
 
         with (
             patch.object(views, "create_drawer"),
             patch.object(views.nav_state, "set_active_route"),
             patch.object(views, "create_add_audio_page") as render_add,
-            patch.object(views, "create_remove_audio_page") as render_remove,
+            patch.object(views, "create_add_audio_flow_page") as render_flow,
         ):
             views.add_audio_page()
             render_add.assert_called_once_with()
-            render_add.reset_mock()
-            views.add_only_audio_page()
-            render_add.assert_called_once_with(delete_existing=False)
-            views.remove_audio_page()
-            render_remove.assert_called_once_with()
-        self.assertTrue({"/audio/add", "/audio/remove", "/audio/add-only"}.issubset(views.router.routes))
+            views.add_audio_flow_page()
+            render_flow.assert_called_once_with()
+        self.assertTrue({"/audio/add", "/audio/flow"}.issubset(views.router.routes))
+        self.assertNotIn("/audio/remove", views.router.routes)
+        self.assertNotIn("/audio/add-only", views.router.routes)
 
 
 if __name__ == "__main__":

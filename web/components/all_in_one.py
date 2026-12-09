@@ -310,6 +310,9 @@ def create_all_in_one_page() -> None:
     def start_action(action: str) -> None:
         invoke(lambda: controller.start(action))
 
+    async def stop_action() -> None:
+        await asyncio.to_thread(controller.stop)
+
     def reset_all() -> None:
         with ui.dialog() as dlg, ui.card().classes("gap-3"):
             ui.label("Đặt lại trạng thái pipeline cho toàn bộ danh sách bài hát?")
@@ -569,10 +572,15 @@ def create_all_in_one_page() -> None:
                 controls["gpt_session"] = ui.input(
                     "Hoặc dán Access Token / Cookie ChatGPT (nếu cần đổi)",
                 ).props("outlined dense type=password").classes("w-full mb-2")
+                image_model_value = (
+                    settings.get("image_model")
+                    if settings.get("image_model") in IMAGE_MODELS
+                    else IMAGE_MODELS[0]
+                )
                 fields["image_model"] = ui.select(
-                    IMAGE_MODELS,
+                    list(IMAGE_MODELS),
                     label="Model vẽ ảnh ChatGPT",
-                    value=settings["image_model"],
+                    value=image_model_value,
                     on_change=lambda e: change("image_model", e.value),
                 ).props("outlined dense").classes("w-full mb-2")
                 fields["image_prompt"] = ui.textarea(
@@ -631,7 +639,7 @@ def create_all_in_one_page() -> None:
                     "Dừng khẩn cấp",
                     icon="stop",
                     color="negative",
-                    on_click=controller.stop,
+                    on_click=stop_action,
                 )
                 controls["reset_btn"] = ui.button(
                     "Đặt lại tiến độ",
