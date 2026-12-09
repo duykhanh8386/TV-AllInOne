@@ -908,8 +908,8 @@ class AllInOnePipelineController:
             raise ValueError(f"Không tìm thấy kênh {channel_id}")
 
         flow_mode = settings["flow_mode"]
-        match_by_name = bool(settings.get("match_music_by_name", True))
-        loop_transition = bool(settings.get("loop_transition", True))
+        match_by_name = True
+        loop_transition = True
         stem = item["stem"]
         video_src = Path(item.get("video_path") or "")
         if not item.get("video_path") or not video_src.is_file():

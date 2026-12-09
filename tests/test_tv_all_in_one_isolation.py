@@ -92,6 +92,15 @@ class TvAllInOneIsolationTests(unittest.TestCase):
                 if isinstance(el, ui.select) and el._props.get("label") == "Model vẽ ảnh ChatGPT"
             )
             self.assertEqual(model_select.options, list(IMAGE_MODELS))
+            switch_texts = {
+                el.text for el in client.elements.values()
+                if isinstance(el, ui.switch)
+            }
+            self.assertNotIn("Ghép nhạc trùng với tiêu đề video", switch_texts)
+            self.assertNotIn(
+                "Cross Dissolve giữa các vòng loop (Shift+D, xóa overlay đen đầu/cuối)",
+                switch_texts,
+            )
 
     def test_drawer_only_shows_core_and_requested_tuat_flows(self):
         from unittest.mock import patch

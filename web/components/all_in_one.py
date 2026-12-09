@@ -348,8 +348,6 @@ def create_all_in_one_page() -> None:
                 "output_folder",
                 "flow_mode",
                 "auto_seo_enabled",
-                "match_music_by_name",
-                "loop_transition",
                 "audio_languages",
                 "image_prompt",
                 "image_model",
@@ -507,18 +505,6 @@ def create_all_in_one_page() -> None:
                     value=settings["flow_mode"],
                     on_change=lambda e: change("flow_mode", e.value),
                 ).props("inline")
-
-                with ui.row().classes("w-full items-center gap-6 flex-wrap"):
-                    fields["match_music_by_name"] = ui.switch(
-                        "Ghép nhạc trùng với tiêu đề video",
-                        value=settings["match_music_by_name"],
-                        on_change=lambda e: change("match_music_by_name", bool(e.value)),
-                    )
-                    fields["loop_transition"] = ui.switch(
-                        "Cross Dissolve giữa các vòng loop (Shift+D, xóa overlay đen đầu/cuối)",
-                        value=settings["loop_transition"],
-                        on_change=lambda e: change("loop_transition", bool(e.value)),
-                    )
 
                 with ui.column().classes("w-full gap-1") as auto_seo_row:
                     controls["auto_seo_row"] = auto_seo_row
