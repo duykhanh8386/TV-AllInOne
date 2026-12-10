@@ -14,11 +14,13 @@ from src.muse_cookie_engine import (
     MuseAccountExpiredError,
     MuseCookieAccount,
     MuseCookieAccountStore,
+    MuseCookieError,
     MuseCookieVideoGenerator,
     _build_muse_chrome_options,
     _clean_chrome_profile_locks,
     _create_muse_driver,
     _quit_muse_driver,
+    build_muse_image_to_video_prompt,
     check_single_cookie_account,
     classify_muse_check_status,
     extract_email_from_text_or_cookies,
@@ -26,6 +28,7 @@ from src.muse_cookie_engine import (
     is_muse_quota_exhausted,
     parse_muse_cookies,
     query_fresh_muse_videos,
+    upload_muse_image,
 )
 
 
@@ -501,6 +504,101 @@ class MuseCookieEngineTests(unittest.TestCase):
             ):
                 app_utils.create_driver()
                 self.assertEqual(calls, [None])
+
+    def test_build_muse_image_to_video_prompt_wraps_style_and_preserves_explicit_commands(self):
+        self.assertEqual(build_muse_image_to_video_prompt(""), DEFAULT_MUSE_PROMPT)
+        style_only = "Cinematic, photorealistic, slow smooth camera movement."
+        wrapped = build_muse_image_to_video_prompt(style_only)
+        self.assertTrue(wrapped.startswith("Tạo 1 video"))
+        self.assertIn("ảnh đã đính kèm", wrapped)
+        self.assertIn(style_only, wrapped)
+
+        explicit = "Animate this image with gentle water ripples"
+        self.assertEqual(build_muse_image_to_video_prompt(explicit), explicit)
+
+    def test_upload_muse_image_stages_ascii_path_cleans_up_and_verifies_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            emoji_img = Path(tmp) / "ANDRÉS FRANCO 🔥 2027.png"
+            emoji_img.write_bytes(b"\x89PNG\r\n\x1a\nfakepngdata")
+
+            sent_paths = []
+            temp_dirs_seen = []
+
+            class FakeField:
+                def send_keys(self, path_str):
+                    sent_paths.append(path_str)
+                    temp_dirs_seen.append(Path(path_str).parent)
+                    self.assert_exists = Path(path_str).is_file()
+
+            fake_field = FakeField()
+            snapshots = [
+                {"fingerprints": ["baseline"], "uploading": False},
+                {"fingerprints": ["baseline", "img:blob:preview1|"], "uploading": False},
+            ]
+
+            with (
+                patch.object(mce, "_find_composer_file_inputs", return_value=[fake_field]),
+                patch.object(mce, "_composer_attachment_snapshot", side_effect=snapshots),
+                patch.object(mce.time, "sleep"),
+            ):
+                ok = upload_muse_image(object(), emoji_img)
+
+            self.assertTrue(ok)
+            self.assertEqual(len(sent_paths), 1)
+            staged = Path(sent_paths[0])
+            self.assertEqual(staged.name, "muse_ref_input.png")
+            self.assertNotIn("🔥", sent_paths[0])
+            self.assertTrue(fake_field.assert_exists)
+            self.assertFalse(temp_dirs_seen[0].exists())
+
+    def test_upload_muse_image_escalates_tier2_tier3_and_raises_without_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "thumb.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\nfakepngdata")
+
+            class FakeField:
+                def __init__(self):
+                    self.calls = []
+
+                def send_keys(self, value):
+                    self.calls.append(value)
+
+            # Tier 1 fails to produce preview -> Tier 2 succeeds after uploading finishes
+            f1 = FakeField()
+            f2 = FakeField()
+            wait_results = [False, True]
+            with (
+                patch.object(mce, "_find_composer_file_inputs", return_value=[f1]),
+                patch.object(mce, "_click_composer_attach_and_capture_input", return_value=[f2]),
+                patch.object(mce, "_composer_attachment_snapshot", return_value={"fingerprints": [], "uploading": False}),
+                patch.object(mce, "_wait_for_muse_attachment", side_effect=wait_results) as mock_wait,
+            ):
+                self.assertTrue(upload_muse_image(object(), img))
+            self.assertEqual(len(f1.calls), 1)
+            self.assertEqual(len(f2.calls), 1)
+            self.assertEqual(mock_wait.call_count, 2)
+
+            # Tier 1 & 2 find no input -> Tier 3 paste succeeds
+            with (
+                patch.object(mce, "_find_composer_file_inputs", return_value=[]),
+                patch.object(mce, "_click_composer_attach_and_capture_input", return_value=[]),
+                patch.object(mce, "_composer_attachment_snapshot", return_value={"fingerprints": [], "uploading": False}),
+                patch.object(mce, "_inject_image_via_datatransfer", side_effect=lambda drv, p, mode: mode == "paste") as mock_inject,
+                patch.object(mce, "_wait_for_muse_attachment", return_value=True),
+            ):
+                self.assertTrue(upload_muse_image(object(), img))
+            mock_inject.assert_called_once()
+
+            # When all tiers fail to show preview -> raises MuseCookieError (never silently sends text-only)
+            with (
+                patch.object(mce, "_find_composer_file_inputs", return_value=[FakeField()]),
+                patch.object(mce, "_click_composer_attach_and_capture_input", return_value=[]),
+                patch.object(mce, "_composer_attachment_snapshot", return_value={"fingerprints": [], "uploading": False}),
+                patch.object(mce, "_inject_image_via_datatransfer", return_value=True),
+                patch.object(mce, "_wait_for_muse_attachment", return_value=False),
+                self.assertRaisesRegex(MuseCookieError, "không thấy preview ảnh"),
+            ):
+                upload_muse_image(object(), img)
 
 
 if __name__ == "__main__":

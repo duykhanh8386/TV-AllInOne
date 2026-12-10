@@ -50,12 +50,36 @@ _PROFILE_LOCK_FILES = (
 
 MUSE_DEFAULT_URL = "https://muse.ai/"
 
-DEFAULT_MUSE_PROMPT = (
+DEFAULT_MUSE_STYLE_SUFFIX = (
     "Cinematic, photorealistic, slow smooth camera movement, peaceful emotional atmosphere, "
     "soft cinematic lighting, beautiful natural colors, elegant composition, subtle motion, "
     "shallow depth of field, highly detailed, 4K HDR, no people, no animals, no text, no logo, "
     "no sudden movement, no camera shake."
 )
+
+DEFAULT_MUSE_PROMPT = (
+    "Tạo 1 video tỉ lệ 16:9 trực tiếp từ ảnh đã đính kèm (giữ nguyên bố cục, chủ thể và màu sắc của ảnh, "
+    "chỉ thêm chuyển động mượt nhẹ liên tục). Phong cách: " + DEFAULT_MUSE_STYLE_SUFFIX
+)
+
+_IMAGE_TO_VIDEO_COMMAND_RE = re.compile(
+    r"(?:tạo\s*\d*\s*video|chuyển\s+ảnh|video\s+từ\s+ảnh|create\s+(?:a|\d+)?\s*video|"
+    r"generate\s+(?:a|\d+)?\s*video|animate\s+(?:this|the)\s+(?:attached\s+)?image|image[\s-]to[\s-]video)",
+    re.IGNORECASE,
+)
+
+
+def build_muse_image_to_video_prompt(prompt: str) -> str:
+    """Ensure prompt explicitly instructs Muse AI to create a video from the attached image."""
+    text = str(prompt or "").strip()
+    if not text:
+        return DEFAULT_MUSE_PROMPT
+    if _IMAGE_TO_VIDEO_COMMAND_RE.search(text):
+        return text
+    return (
+        "Tạo 1 video tỉ lệ 16:9 trực tiếp từ ảnh đã đính kèm (giữ nguyên bố cục, chủ thể và màu sắc của ảnh, "
+        f"chỉ thêm chuyển động mượt nhẹ liên tục). Phong cách: {text}"
+    )
 
 MUSE_APP_SELECTORS = (
     "[data-testid*='account' i]",
@@ -1073,31 +1097,431 @@ def get_muse_recent_text(driver: Any) -> str:
         return ""
 
 
-def upload_muse_image(driver: Any, image_path: Path) -> bool:
-    """Attach the source thumbnail image to Muse AI chat composer."""
+def _stage_ascii_upload_copy(image_path: Path) -> tuple[Path, Path]:
+    """Copy source image to a temporary ASCII-only path so ChromeDriver send_keys never chokes on emojis/Unicode."""
     resolved = Path(image_path).resolve()
     if not resolved.is_file() or resolved.stat().st_size <= 0:
         raise MuseCookieError(f"Không tìm thấy ảnh đầu vào cho Muse AI: {resolved}")
+    suffix = resolved.suffix.lower()
+    if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
+        suffix = ".png"
+    temp_dir = Path(tempfile.mkdtemp(prefix="muse_img_"))
+    ascii_copy = temp_dir / f"muse_ref_input{suffix}"
+    shutil.copy2(resolved, ascii_copy)
+    return temp_dir, ascii_copy
 
-    inputs = _find(driver, "css selector", "input[type='file']")
-    if not inputs:
-        _click_by_text(driver, ATTACH_TEXTS)
-        time.sleep(1.0)
-        inputs = _find(driver, "css selector", "input[type='file']")
 
-    for field in reversed(inputs):
-        try:
-            accept = _attr(field, "accept").casefold()
-            if accept and "image" not in accept and not any(
-                ext in accept for ext in (".png", ".jpg", ".jpeg", ".webp")
-            ):
-                continue
-            field.send_keys(str(resolved))
-            time.sleep(2.0)
-            return True
-        except Exception:
+def _composer_attachment_snapshot(
+    driver: Any, expected_filename: str = "muse_ref_input"
+) -> dict[str, Any]:
+    """Return current composer attachment preview fingerprints and active-upload indicator."""
+    try:
+        res = driver.execute_script(
+            """
+            const expectedName = String(arguments[0] || 'muse_ref_input').toLowerCase();
+            const isExcluded = el => !!el.closest(
+                'aside,nav,header,[data-testid*="sidebar" i],[data-testid*="history" i],'
+                + '[data-message-item="true"],[data-message-role],[data-message-group-id]'
+            );
+            const isVisibleEl = el => {
+                if (!el) return false;
+                try {
+                    const st = getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                } catch (e) { return true; }
+            };
+            let root = null;
+            const inputs = [...document.querySelectorAll('textarea,[contenteditable="true"]')].filter(
+                t => !isExcluded(t) && isVisibleEl(t)
+            );
+            if (inputs.length) {
+                const ta = inputs[inputs.length - 1];
+                root = ta.closest('form,[data-testid*="composer" i]');
+                if (!root) {
+                    let cur = ta.parentElement;
+                    for (let i = 0; i < 5 && cur && cur !== document.body; i++) {
+                        if (cur.querySelector('[data-message-item="true"],[data-message-role]')) break;
+                        root = cur;
+                        cur = cur.parentElement;
+                    }
+                }
+            }
+            const fps = new Set();
+            const addPreviewNode = el => {
+                if (!el || isExcluded(el)) return;
+                if (el.tagName === 'IMG') {
+                    const src = (el.currentSrc || el.getAttribute('src') || el.src || '').trim();
+                    const alt = (el.getAttribute('alt') || '').trim();
+                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+                    if (!src) return;
+                    if (!/^blob:|^data:image\\//i.test(src) && r.width > 0 && r.width <= 24 && r.height <= 24) return;
+                    fps.add('img:' + src.slice(0, 180) + '|' + alt);
+                    return;
+                }
+                const cls = String(el.className || '').slice(0, 80);
+                const tid = el.getAttribute('data-testid') || '';
+                const aria = el.getAttribute('aria-label') || '';
+                fps.add('node:' + el.tagName + '|' + tid + '|' + aria + '|' + cls);
+            };
+            if (root) {
+                root.querySelectorAll(
+                    'img,[data-testid*="preview" i],[data-testid*="attachment" i],'
+                    + '[class*="attachment" i],[class*="preview" i],[class*="thumbnail" i],'
+                    + 'button[aria-label*="remove" i],button[aria-label*="xóa" i],button[aria-label*="delete" i]'
+                ).forEach(addPreviewNode);
+                root.querySelectorAll('span,div,p,button').forEach(el => {
+                    const txt = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                    if (txt.includes(expectedName)) fps.add('chip:' + expectedName);
+                });
+            }
+            document.querySelectorAll(
+                '[data-testid*="preview" i] img,[data-testid*="attachment" i] img,img[alt*="preview" i],img[src^="blob:"]'
+            ).forEach(addPreviewNode);
+            let uploading = false;
+            if (root) {
+                uploading = [...root.querySelectorAll(
+                    '[aria-busy="true"],[role="progressbar"],[data-testid*="uploading" i],[class*="spinner" i]'
+                )].some(isVisibleEl);
+            }
+            return { fingerprints: Array.from(fps), uploading };
+            """,
+            expected_filename,
+        )
+        if isinstance(res, dict):
+            fps = [str(x) for x in (res.get("fingerprints") or []) if x]
+            return {"fingerprints": fps, "uploading": bool(res.get("uploading"))}
+    except Exception:
+        pass
+    return {"fingerprints": [], "uploading": False}
+
+
+def _wait_for_muse_attachment(
+    driver: Any,
+    baseline_fps: set[str],
+    *,
+    appear_timeout: float = 6.0,
+    upload_timeout: float = 35.0,
+    expected_filename: str = "muse_ref_input",
+) -> bool:
+    """Wait for a new image attachment preview to appear and finish uploading."""
+    started = time.monotonic()
+    appear_deadline = started + appear_timeout
+    upload_deadline = started + max(appear_timeout, upload_timeout)
+    appeared = False
+    while time.monotonic() < upload_deadline:
+        check_stopped()
+        snap = _composer_attachment_snapshot(driver, expected_filename=expected_filename)
+        added = set(snap.get("fingerprints") or []) - baseline_fps
+        if added:
+            appeared = True
+            if not snap.get("uploading"):
+                time.sleep(0.8)
+                return True
+        elif appeared:
+            return False
+        elif time.monotonic() >= appear_deadline:
+            return False
+        time.sleep(0.4)
+    return False
+
+
+def _find_composer_file_inputs(driver: Any) -> list[Any]:
+    """Return usable image <input type='file'> elements, composer-scoped inputs first."""
+    candidates: list[Any] = []
+    try:
+        js_inputs = driver.execute_script(
+            """
+            const isExcluded = el => !!el.closest(
+                'aside,nav,header,[data-testid*="sidebar" i],[data-testid*="history" i],'
+                + '[data-message-item="true"],[data-message-role],[data-message-group-id]'
+            );
+            const inputs = [...document.querySelectorAll('input[type="file"]')].filter(el => !isExcluded(el));
+            const taList = [...document.querySelectorAll('textarea,[contenteditable="true"]')].filter(t => !isExcluded(t));
+            const ta = taList.length ? taList[taList.length - 1] : null;
+            const composer = ta ? ta.closest('form,[data-testid*="composer" i]') : null;
+            const inComposer = [];
+            const others = [];
+            for (const inp of inputs) {
+                if (composer && composer.contains(inp)) inComposer.push(inp);
+                else others.push(inp);
+            }
+            return inComposer.concat(others);
+            """
+        )
+        if isinstance(js_inputs, list):
+            candidates.extend(js_inputs)
+    except Exception:
+        pass
+    if not candidates:
+        candidates = _find(driver, "css selector", "input[type='file']")
+
+    filtered: list[Any] = []
+    seen_ids: set[int] = set()
+    for field in candidates:
+        if field is None or id(field) in seen_ids:
             continue
-    raise MuseCookieError("Không tìm thấy ô tải ảnh lên trong giao diện Muse AI.")
+        seen_ids.add(id(field))
+        accept = _attr(field, "accept").casefold()
+        if accept and "image" not in accept and "*/*" not in accept and not any(
+            ext in accept for ext in (".png", ".jpg", ".jpeg", ".webp")
+        ):
+            continue
+        filtered.append(field)
+    return filtered
+
+
+def _click_composer_attach_and_capture_input(driver: Any) -> list[Any]:
+    """Click the composer '+' / attach button with a temporary click hook to capture any file input."""
+    captured: Any = None
+    try:
+        driver.execute_script(
+            """
+            window.__muse_captured_file_input = null;
+            if (!window.__muse_orig_input_click) {
+                window.__muse_orig_input_click = HTMLInputElement.prototype.click;
+            }
+            HTMLInputElement.prototype.click = function() {
+                if (String(this.type || '').toLowerCase() === 'file') {
+                    window.__muse_captured_file_input = this;
+                    return;
+                }
+                return window.__muse_orig_input_click.apply(this, arguments);
+            };
+            const isExcluded = el => !!el.closest(
+                'aside,nav,header,[data-testid*="sidebar" i],[data-testid*="history" i],'
+                + '[data-message-item="true"],[data-message-role],[data-message-group-id]'
+            );
+            const isVisibleBtn = b => {
+                if (!b || isExcluded(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+                const r = b.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+            const isSendOrMic = b => {
+                const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+                return /send|submit|generate|create video|voice|mic|record|stop|dừng|cancel|hủy|gửi/i.test(lbl);
+            };
+            const explicitSelectors = [
+                "button[aria-label='Attach file']",
+                "button[aria-label*='attach' i]",
+                "button[aria-label*='upload' i]",
+                "button[aria-label*='add' i]",
+                "button[aria-label*='image' i]",
+                "button[aria-label*='đính kèm' i]",
+                "button[aria-label*='thêm' i]",
+                "button[aria-label*='tải' i]",
+                "button[data-testid*='upload' i]",
+                "button[data-testid*='attach' i]"
+            ];
+            for (const sel of explicitSelectors) {
+                const matches = [...document.querySelectorAll(sel)].filter(b => isVisibleBtn(b) && !isSendOrMic(b));
+                if (matches.length) {
+                    matches[matches.length - 1].click();
+                    return true;
+                }
+            }
+            const tas = [...document.querySelectorAll('textarea,[contenteditable="true"]')].filter(
+                t => !isExcluded(t) && t.getBoundingClientRect().width > 0
+            );
+            if (tas.length) {
+                const ta = tas[tas.length - 1];
+                const taRect = ta.getBoundingClientRect();
+                const container = ta.closest('form,[data-testid*="composer" i]') || ta.parentElement?.parentElement || ta.parentElement;
+                if (container) {
+                    const btns = [...container.querySelectorAll('button,[role="button"]')].filter(
+                        b => b !== ta && isVisibleBtn(b) && !isSendOrMic(b)
+                    );
+                    const leftBtns = btns.filter(b => b.getBoundingClientRect().left <= taRect.left + 40);
+                    const targetBtn = leftBtns[0] || btns[0];
+                    if (targetBtn) {
+                        targetBtn.click();
+                        return true;
+                    }
+                }
+            }
+            return false;
+            """
+        )
+        time.sleep(0.7)
+        has_captured = driver.execute_script("return !!window.__muse_captured_file_input;")
+        if not has_captured:
+            clicked_menu = driver.execute_script(
+                """
+                const menus = document.querySelectorAll(
+                    '[role="menu"],[role="listbox"],[data-radix-popper-content-wrapper],'
+                    + '[class*="popover" i],[class*="menu" i],[class*="dropdown" i]'
+                );
+                const rx = /upload|image|photo|file|attach|tải|ảnh|tệp|đính kèm|máy tính|computer|device/i;
+                for (const menu of menus) {
+                    const items = menu.querySelectorAll('button,[role="menuitem"],[role="option"],div[tabindex],li,label');
+                    for (const item of items) {
+                        const lbl = ((item.innerText || '') + ' ' + (item.getAttribute('aria-label') || '')).trim();
+                        if (lbl && rx.test(lbl)) {
+                            item.click();
+                            return true;
+                        }
+                    }
+                }
+                return false;
+                """
+            )
+            if clicked_menu:
+                time.sleep(0.6)
+        captured = driver.execute_script(
+            """
+            const inp = window.__muse_captured_file_input;
+            if (!inp) return null;
+            if (!inp.isConnected && document.body) {
+                inp.style.display = 'none';
+                document.body.appendChild(inp);
+            }
+            return inp;
+            """
+        )
+    except Exception:
+        pass
+    finally:
+        try:
+            driver.execute_script(
+                """
+                if (window.__muse_orig_input_click) {
+                    HTMLInputElement.prototype.click = window.__muse_orig_input_click;
+                    delete window.__muse_orig_input_click;
+                }
+                delete window.__muse_captured_file_input;
+                """
+            )
+        except Exception:
+            pass
+
+    discovered = _find_composer_file_inputs(driver)
+    if captured is not None and captured not in discovered:
+        return [captured, *discovered]
+    return discovered
+
+
+def _inject_image_via_datatransfer(driver: Any, ascii_path: Path, mode: str) -> bool:
+    """Inject an image into the composer via ClipboardEvent paste, DragEvent drop, or input.files."""
+    suffix = ascii_path.suffix.lower()
+    mime = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }.get(suffix, "image/png")
+    b64 = base64.b64encode(ascii_path.read_bytes()).decode("ascii")
+    try:
+        return bool(
+            driver.execute_script(
+                """
+                const b64 = arguments[0];
+                const filename = arguments[1];
+                const mime = arguments[2];
+                const mode = arguments[3];
+                const bin = atob(b64);
+                const arr = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                const file = new File([arr], filename, { type: mime, lastModified: Date.now() });
+                const dt = new DataTransfer();
+                dt.items.add(file);
+                const isExcluded = el => !!el.closest(
+                    'aside,nav,header,[data-testid*="sidebar" i],[data-testid*="history" i],'
+                    + '[data-message-item="true"],[data-message-role],[data-message-group-id]'
+                );
+                const inputs = [...document.querySelectorAll('textarea,[contenteditable="true"]')].filter(t => !isExcluded(t));
+                const ta = inputs.length ? inputs[inputs.length - 1] : null;
+                const composer = ta ? (ta.closest('form,[data-testid*="composer" i]') || ta.parentElement) : null;
+                if (mode === 'paste') {
+                    const target = ta || composer || document.body;
+                    if (!target) return false;
+                    try { target.focus(); } catch (e) {}
+                    const evt = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+                    target.dispatchEvent(evt);
+                    return true;
+                }
+                if (mode === 'drop') {
+                    const target = composer || ta;
+                    if (!target) return false;
+                    for (const evName of ['dragenter', 'dragover', 'drop']) {
+                        const evt = new DragEvent(evName, { bubbles: true, cancelable: true, dataTransfer: dt });
+                        target.dispatchEvent(evt);
+                    }
+                    return true;
+                }
+                if (mode === 'input') {
+                    const fInputs = [...document.querySelectorAll('input[type="file"]')].filter(el => !isExcluded(el));
+                    const inp = (composer && composer.querySelector('input[type="file"]')) || fInputs[0];
+                    if (!inp) return false;
+                    inp.files = dt.files;
+                    inp.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+                    inp.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+                    return true;
+                }
+                return false;
+                """,
+                b64,
+                ascii_path.name,
+                mime,
+                mode,
+            )
+        )
+    except Exception:
+        return False
+
+
+def upload_muse_image(driver: Any, image_path: Path, *, timeout_seconds: float = 45.0) -> bool:
+    """Attach the source thumbnail image to Muse AI chat composer and confirm its preview."""
+    temp_dir, ascii_copy = _stage_ascii_upload_copy(image_path)
+    try:
+        baseline = _composer_attachment_snapshot(driver, expected_filename=ascii_copy.stem)
+        baseline_fps = set(baseline.get("fingerprints") or [])
+        tried: set[int] = set()
+
+        def try_file_inputs(inputs: list[Any], appear_wait: float) -> bool:
+            for field in inputs:
+                if field is None or id(field) in tried:
+                    continue
+                tried.add(id(field))
+                try:
+                    field.send_keys(str(ascii_copy))
+                except Exception:
+                    continue
+                if _wait_for_muse_attachment(
+                    driver,
+                    baseline_fps,
+                    appear_timeout=appear_wait,
+                    upload_timeout=timeout_seconds,
+                    expected_filename=ascii_copy.stem,
+                ):
+                    return True
+            return False
+
+        # Tier 1: Direct composer file inputs
+        if try_file_inputs(_find_composer_file_inputs(driver), appear_wait=6.0):
+            return True
+
+        # Tier 2: Click '+' / Attach button, handle popover menu / hooked file input
+        if try_file_inputs(_click_composer_attach_and_capture_input(driver), appear_wait=6.0):
+            return True
+
+        # Tier 3: JS DataTransfer paste -> drag/drop -> file input assignment
+        for mode in ("paste", "drop", "input"):
+            if _inject_image_via_datatransfer(driver, ascii_copy, mode):
+                if _wait_for_muse_attachment(
+                    driver,
+                    baseline_fps,
+                    appear_timeout=5.0,
+                    upload_timeout=timeout_seconds,
+                    expected_filename=ascii_copy.stem,
+                ):
+                    return True
+
+        raise MuseCookieError(
+            "Không thể đính kèm ảnh lên Muse AI (không thấy preview ảnh trong khung chat); đã dừng trước khi gửi prompt."
+        )
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def fill_muse_chat_prompt(driver: Any, text: str) -> bool:
@@ -1762,7 +2186,8 @@ class _SingleMuseCookieSession:
 
         if on_progress:
             on_progress(f"[{self.account.name}] Đang gửi prompt tạo video Muse AI…")
-        if not fill_muse_chat_prompt(driver, prompt):
+        effective_prompt = build_muse_image_to_video_prompt(prompt)
+        if not fill_muse_chat_prompt(driver, effective_prompt):
             raise MuseAccountExpiredError("Không thể điền prompt vào Muse AI; thử đổi tài khoản.")
         time.sleep(1.0)
         submit_muse_chat_prompt(driver)
@@ -1787,7 +2212,7 @@ class _SingleMuseCookieSession:
                         return val.length > 20 && val.includes(prompt);
                     });
                     """,
-                    prompt,
+                    effective_prompt,
                 )
             )
         except Exception:
