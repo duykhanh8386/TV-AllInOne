@@ -801,6 +801,63 @@ def _bundled_chromedriver() -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _chrome_major_from_binary() -> int | None:
+    """Read Chrome's major version from chrome.exe PE version resource without subprocesses."""
+    if os.name != "nt":
+        return None
+    candidates: list[Path] = []
+    for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_key)
+        if base:
+            candidates.append(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe")
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _VSFixedFileInfo(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", wintypes.DWORD),
+                ("dwStrucVersion", wintypes.DWORD),
+                ("dwFileVersionMS", wintypes.DWORD),
+                ("dwFileVersionLS", wintypes.DWORD),
+                ("dwProductVersionMS", wintypes.DWORD),
+                ("dwProductVersionLS", wintypes.DWORD),
+            ]
+
+        version_dll = ctypes.windll.version
+    except (ImportError, AttributeError, OSError):
+        return None
+
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            path_str = str(candidate)
+            handle = wintypes.DWORD(0)
+            size = version_dll.GetFileVersionInfoSizeW(path_str, ctypes.byref(handle))
+            if not size:
+                continue
+            buf = ctypes.create_string_buffer(size)
+            if not version_dll.GetFileVersionInfoW(path_str, 0, size, buf):
+                continue
+            ptr = ctypes.c_void_p()
+            length = wintypes.UINT(0)
+            if not version_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+                continue
+            if not ptr.value or length.value < ctypes.sizeof(_VSFixedFileInfo):
+                continue
+            info = _VSFixedFileInfo.from_address(ptr.value)
+            if info.dwSignature != 0xFEEF04BD:
+                continue
+            major = int(info.dwProductVersionMS >> 16)
+            if major > 0:
+                return major
+        except (OSError, ValueError, ctypes.ArgumentError):
+            continue
+    return None
+
+
 def _chrome_major_version() -> int | None:
     if os.name != "nt":
         return None
@@ -810,17 +867,18 @@ def _chrome_major_version() -> int | None:
         locations = (
             (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Google\Chrome\BLBeacon"),
             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Google\Chrome\BLBeacon"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Google\Chrome\BLBeacon"),
         )
         for hive, key_path in locations:
             try:
                 with winreg.OpenKey(hive, key_path) as key:
                     version, _ = winreg.QueryValueEx(key, "version")
                 return int(str(version).split(".", 1)[0])
-            except OSError:
+            except (OSError, ValueError):
                 continue
-    except (ImportError, ValueError):
+    except ImportError:
         pass
-    return None
+    return _chrome_major_from_binary()
 
 
 def _driver_major_version(driver_path: Path) -> int | None:
@@ -835,6 +893,16 @@ def _driver_major_version(driver_path: Path) -> int | None:
         return int(match.group(1)) if match else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+
+
+def _valid_webdriver_executable(driver_path: str | Path) -> Path:
+    """Validate that a managed ChromeDriver path points to a real executable."""
+    resolved = Path(driver_path)
+    if not resolved.is_file():
+        raise FileNotFoundError(f"ChromeDriver does not exist: {resolved}")
+    if os.name == "nt" and resolved.suffix.lower() != ".exe":
+        raise RuntimeError(f"Invalid ChromeDriver executable path: {resolved}")
+    return resolved
 
 
 pass
@@ -859,7 +927,7 @@ def create_driver(enable_performance_log: bool = False, *, start_offscreen: bool
     bundled_driver = _bundled_chromedriver()
     chrome_major = _chrome_major_version()
     driver_major = _driver_major_version(bundled_driver) if bundled_driver else None
-    if bundled_driver and (chrome_major is None or driver_major == chrome_major):
+    if bundled_driver and chrome_major is not None and driver_major == chrome_major:
         try:
             logger.info("Using bundled ChromeDriver {}", bundled_driver)
             return register_driver(
@@ -871,17 +939,26 @@ def create_driver(enable_performance_log: bool = False, *, start_offscreen: bool
         except TaskStopped:
             raise
         except Exception as exc:
-            logger.warning("Bundled ChromeDriver failed; trying managed driver: {}", exc)
+            logger.warning("Bundled ChromeDriver failed; trying Selenium Manager: {}", exc)
     elif bundled_driver:
         logger.warning(
-            "Bundled ChromeDriver major {} does not match Chrome {}; downloading a compatible driver.",
+            "Bundled ChromeDriver major {} does not match Chrome {}; trying Selenium Manager.",
             driver_major,
             chrome_major,
         )
+
     try:
+        return register_driver(webdriver.Chrome(options=options))
+    except TaskStopped:
+        raise
+    except Exception as sm_exc:
+        logger.warning("Selenium Manager failed; trying webdriver-manager: {}", sm_exc)
+
+    try:
+        wdm_driver = _valid_webdriver_executable(ChromeDriverManager().install())
         return register_driver(
             webdriver.Chrome(
-                service=Service(ChromeDriverManager().install()),
+                service=Service(str(wdm_driver)),
                 options=options,
             )
         )

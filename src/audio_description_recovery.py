@@ -10,6 +10,7 @@ from src.utils import normalize_path
 
 DESCRIPTION_VERIFY_SECONDS = 30
 DESCRIPTION_RETRY_SECONDS = 30
+COMPLETED_REVERIFY_SECONDS = 15 * 60
 AUDIO_CONTENT_TYPES = ("dubbed", "descriptive")
 
 
@@ -49,23 +50,45 @@ def description_work_due(entry: dict, now: float) -> bool:
     return audio_work_due(entry, now, "descriptive")
 
 
-def audio_work_due(entry: dict, now: float, audio_content_type: str) -> bool:
-    watching = entry.get(track_state_prefix(audio_content_type) + "_processing_observations")
-    if (audio_entry_complete(entry, audio_content_type) and not watching) or not description_languages(entry):
+def completed_reverify_due(entry: dict, now: float, audio_content_type: str) -> bool:
+    prefix = track_state_prefix(audio_content_type)
+    if not audio_entry_complete(entry, audio_content_type) or entry.get(prefix + "_processing_observations"):
         return False
+    raw_next = entry.get(prefix + "_next_check_at")
+    if raw_next not in (None, ""):
+        try:
+            return float(raw_next) <= now
+        except (ValueError, TypeError):
+            return True
+    raw_completed = entry.get(prefix + "_completed_at")
+    if raw_completed not in (None, ""):
+        try:
+            return float(raw_completed) + COMPLETED_REVERIFY_SECONDS <= now
+        except (ValueError, TypeError):
+            return True
+    return False
+
+
+def audio_work_due(entry: dict, now: float, audio_content_type: str) -> bool:
+    if not description_languages(entry):
+        return False
+    prefix = track_state_prefix(audio_content_type)
+    watching = entry.get(prefix + "_processing_observations")
+    if audio_entry_complete(entry, audio_content_type) and not watching:
+        return completed_reverify_due(entry, now, audio_content_type)
     try:
-        return float(entry.get(track_state_prefix(audio_content_type) + "_next_check_at") or 0) <= now
+        return float(entry.get(prefix + "_next_check_at") or 0) <= now
     except (ValueError, TypeError):
         return True
 
 
 def registry_work_due(entry: dict, now: float, audio_types=("descriptive",)) -> bool:
+    if any(audio_work_due(entry, now, kind) for kind in audio_types):
+        return True
     if audio_types and registry_entry_complete(entry, audio_types) and not any(
         entry.get(track_state_prefix(kind) + "_processing_observations") for kind in audio_types
     ):
         return False
-    if any(audio_work_due(entry, now, kind) for kind in audio_types):
-        return True
     monitor = entry.get("caption_monitor") or {}
     if not isinstance(monitor, dict) or not monitor.get("languages"):
         return False
@@ -89,7 +112,14 @@ def _original_audio_track(track: dict) -> bool:
     return kind == "original" or (kind in {"", "dubbed"} and source == "AUDIO_TRACK_SOURCE_UPLOAD")
 
 
-def build_description_recovery_plan(payload: dict, entries: dict, video_ids, audio_content_type="descriptive") -> tuple[list[dict], set[str], dict]:
+def build_description_recovery_plan(
+    payload: dict,
+    entries: dict,
+    video_ids,
+    audio_content_type="descriptive",
+    *,
+    reverify_video_ids: set[str] | None = None,
+) -> tuple[list[dict], set[str], dict]:
     requested = list(dict.fromkeys(str(video_id) for video_id in video_ids))
     readable = UpdateAudioModule._readable_translation_video_ids(payload, requested)
     unreadable = set(requested) - readable
@@ -99,7 +129,10 @@ def build_description_recovery_plan(payload: dict, entries: dict, video_ids, aud
         if video_id not in readable:
             continue
         entry = entries.get(video_id) or {}
-        completed = {str(lang).casefold() for lang in entry.get(track_state_prefix(audio_content_type) + "_completed_languages") or []}
+        prefix = track_state_prefix(audio_content_type)
+        completed = {str(lang).casefold() for lang in entry.get(prefix + "_completed_languages") or []}
+        watching = entry.get(prefix + "_processing_observations") or {}
+        reverify = bool(reverify_video_ids and video_id in reverify_video_ids)
         tracks = [track for track in UpdateAudioModule._video_audio_tracks(payload, video_id)
                   if ((_original_audio_track(track) or UpdateAudioModule._is_creator_dubbed_track(track))
                       if audio_content_type == "dubbed" else
@@ -107,8 +140,6 @@ def build_description_recovery_plan(payload: dict, entries: dict, video_ids, aud
         video_observations = observations[video_id] = {}
         for language in description_languages(entry):
             key = language.casefold()
-            if key in completed and key not in (entry.get(track_state_prefix(audio_content_type) + "_processing_observations") or {}):
-                continue
             states = {}
             original = False
             confirmed_processing = False
@@ -129,15 +160,19 @@ def build_description_recovery_plan(payload: dict, entries: dict, video_ids, aud
                     state = "processing"
                 states.setdefault(state, []).append(str(track["audioTrackId"]))
             state = next((value for value in ("healthy", "processing", "terminal") if value in states), "missing")
+            if key in completed and key not in watching and not reverify and state != "terminal":
+                continue
             track_ids = sorted(set(states.get(state, [])))
             if audio_content_type == "dubbed" and state == "healthy" and not original:
                 track_ids = sorted({track_id for ids in states.values() for track_id in ids})
             video_observations[key] = {"language": language, "state": state, "track_ids": track_ids}
+            if reverify:
+                video_observations[key]["reverify"] = True
             if state == "processing" and not confirmed_processing:
                 video_observations[key]["unconfirmed"] = True
             if original:
                 video_observations[key]["original"] = True
-            if state in {"missing", "terminal"} and (key not in completed or state == "terminal"):
+            if state == "terminal" or (state == "missing" and (key not in completed or reverify)):
                 actions.append({"video_id": video_id, "language": language, "track_ids": track_ids,
                                 "reason": ("missing_description" if audio_content_type == "descriptive" else "missing_audio") if state == "missing" else "terminal",
                                 "audio_content_type": audio_content_type})
@@ -164,14 +199,19 @@ def build_registry_recovery_plan(payload: dict, entries: dict, video_ids, audio_
     actions, unreadable, observations = [], set(), {}
     for kind in audio_types:
         selected = {}
+        reverify_ids = set()
         for video_id in video_ids:
             entry = entries[video_id]
             if audio_work_due(entry, now, kind) or (kind == "dubbed" and "descriptive" in audio_types
                                                    and description_work_due(entry, now)):
+                if completed_reverify_due(entry, now, kind):
+                    reverify_ids.add(video_id)
                 selected[video_id] = dict(entry)
-                if kind == "dubbed" and "descriptive" in audio_types:
+                if kind == "dubbed" and "descriptive" in audio_types and not reverify_ids & {video_id}:
                     selected[video_id]["dubbed_completed_languages"] = []
-        planned, missing, observed = build_description_recovery_plan(payload, selected, list(selected), kind)
+        planned, missing, observed = build_description_recovery_plan(
+            payload, selected, list(selected), kind, reverify_video_ids=reverify_ids,
+        )
         actions.extend(planned)
         unreadable.update(missing)
         observations[kind] = observed

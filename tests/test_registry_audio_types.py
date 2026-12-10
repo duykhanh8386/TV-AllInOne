@@ -467,6 +467,43 @@ class RegistryAudioTypeTests(RegistryAudioFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(self.events, [("add", kind, lang) for lang in languages for kind in ("dubbed", "descriptive")])
         self.render.assert_called_once()
 
+    async def test_completed_video_within_20_days_rechecks_and_repairs_removed_dubbed_and_descriptive_audio(self):
+        self.entry["languages"] = ["en", "vi", "hi"]
+        self.reset_registry()
+        recovery.set_audio_recovery_audio_types(["dubbed", "descriptive"])
+        self.payload = response([
+            audio_track(lang, kind, "READY")
+            for lang in ("en", "vi", "hi") for kind in ("dubbed", "descriptive")
+        ])
+        with patch("src.audio_recovery.time.time", return_value=2000):
+            first = await recovery.run_audio_recovery_cycle(now=2000)
+        self.assertEqual(first["repaired"], 0)
+        self.assertTrue(registry_entry_complete(self.saved_entry(), self.selected()))
+
+        self.fetch.reset_mock()
+        with patch("src.audio_recovery.time.time", return_value=2100):
+            waiting = await recovery.run_audio_recovery_cycle(now=2100)
+        self.assertEqual(waiting["skipped"], "complete_or_waiting")
+        self.fetch.assert_not_called()
+
+        self.payload = response([
+            audio_track(lang, kind, "REMOVED", track_id=f"removed-{lang}-{kind}")
+            for lang in ("en", "vi", "hi") for kind in ("dubbed", "descriptive")
+        ])
+        with patch("src.audio_recovery.time.time", return_value=2901):
+            repaired = await recovery.run_audio_recovery_cycle(now=2901)
+        self.assertEqual(repaired["repaired"], 6)
+        self.assertEqual(self.events, [
+            item
+            for lang in ("en", "vi", "hi")
+            for item in (
+                ("delete", (f"removed-{lang}-dubbed",)),
+                ("add", "dubbed", lang),
+                ("delete", (f"removed-{lang}-descriptive",)),
+                ("add", "descriptive", lang),
+            )
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

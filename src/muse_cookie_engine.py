@@ -25,12 +25,27 @@ from selenium.webdriver.common.keys import Keys
 from webdriver_manager.chrome import ChromeDriverManager
 
 from src.paths import get_data_dir
-from src.task_runtime import TaskStopped, check_stopped, register_driver
+from src.task_runtime import (
+    TaskStopped,
+    check_stopped,
+    register_driver,
+    unregister_driver,
+)
 from src.utils import (
     _bundled_chromedriver,
     _chrome_major_version,
     _driver_major_version,
+    _valid_webdriver_executable,
     get_video_duration,
+)
+
+_MUSE_DRIVER_START_LOCK = threading.Lock()
+_PROFILE_LOCK_FILES = (
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+    "DevToolsActivePort",
+    "lockfile",
 )
 
 MUSE_DEFAULT_URL = "https://muse.ai/"
@@ -269,6 +284,96 @@ def extract_email_from_text_or_cookies(
                 candidate = str(jwt_data.get(key) or "").strip()
                 if _is_valid_email(candidate):
                     return candidate
+    return ""
+
+
+def classify_muse_check_status(ok: bool, message: str) -> str:
+    """Map Muse account verification result to persistent account status."""
+    if ok:
+        return "active"
+    lowered = str(message or "").lower()
+    if any(marker in lowered for marker in ("hết lượt", "hết token", "hạn mức", "quota")):
+        return "quota"
+    if any(marker in lowered for marker in ("lỗi", "khóa", "chặn", "ngắt kết nối")):
+        return "error"
+    return "expired"
+
+
+def extract_email_from_muse_page(driver: Any) -> str:
+    """Extract signed-in user's email from the live Muse AI web page via JS & DOM."""
+    if driver is None:
+        return ""
+
+    js_code = """
+    try {
+        const globals = [
+            window.__USER__,
+            window.user,
+            window.currentUser,
+            window.__INITIAL_STATE__,
+            window.__NEXT_DATA__,
+            window.__NUXT__,
+            window.__MUSE_USER__
+        ];
+        for (const g of globals) {
+            if (!g) continue;
+            const str = typeof g === 'string' ? g : JSON.stringify(g);
+            const m = str.match(/[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+/);
+            if (m) return m[0];
+        }
+
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i) || '';
+            const v = localStorage.getItem(k) || '';
+            const m = (k + ' ' + v).match(/[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+/);
+            if (m) return m[0];
+        }
+
+        for (let i = 0; i < sessionStorage.length; i++) {
+            const k = sessionStorage.key(i) || '';
+            const v = sessionStorage.getItem(k) || '';
+            const m = (k + ' ' + v).match(/[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+/);
+            if (m) return m[0];
+        }
+
+        const nodes = document.querySelectorAll('button, a, div, span, img, [data-testid], [aria-label], [title]');
+        for (const el of nodes) {
+            const txt = [
+                el.innerText || '',
+                el.getAttribute('title') || '',
+                el.getAttribute('aria-label') || '',
+                el.getAttribute('alt') || '',
+                el.getAttribute('data-email') || '',
+                el.getAttribute('href') || ''
+            ].join(' ');
+            const m = txt.match(/[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+/);
+            if (m) return m[0];
+        }
+    } catch (e) {
+        return '';
+    }
+    return '';
+    """
+    try:
+        res = driver.execute_script(js_code)
+        if res and isinstance(res, str) and "@" in res:
+            match = EMAIL_REGEX.search(res)
+            if match and _is_valid_email(match.group(0)):
+                return match.group(0).lower()
+    except Exception:
+        pass
+
+    try:
+        source = str(getattr(driver, "page_source", "") or "")
+        for match in EMAIL_REGEX.finditer(source):
+            em = match.group(0).lower()
+            if _is_valid_email(em) and not any(
+                skip in em for skip in ("support@", "help@", "info@", "contact@", "w3.org", "schema.org")
+            ):
+                return em
+    except Exception:
+        pass
+
     return ""
 
 
@@ -579,56 +684,247 @@ class MuseCookieAccountStore:
             return imported
 
 
+def _clean_chrome_profile_locks(profile_dir: Path) -> None:
+    """Remove stale Chrome lock files without touching external processes."""
+    profile_path = Path(profile_dir).resolve()
+    if not profile_path.is_dir():
+        return
+    targets = [profile_path / name for name in _PROFILE_LOCK_FILES]
+    targets.append(profile_path / "Default" / "LOCK")
+    for target in targets:
+        try:
+            if target.is_file() or target.is_symlink():
+                target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _is_chrome_startup_crash(exc: Exception) -> bool:
+    """Return True when Chrome itself failed to start or the profile is locked."""
+    msg = str(exc or "").lower()
+    if "only supports chrome version" in msg or "this version of chromedriver" in msg:
+        return False
+    crash_markers = (
+        "devtoolsactiveport",
+        "chrome failed to start",
+        "user data directory is already in use",
+        "cannot connect to chrome",
+        "crashed",
+        "session not created",
+    )
+    return any(marker in msg for marker in crash_markers)
+
+
+def _build_muse_chrome_options(
+    profile_dir: Path,
+    download_dir: Path | None = None,
+    *,
+    headless: bool = True,
+    offscreen_fallback: bool = False,
+) -> webdriver.ChromeOptions:
+    """Build Muse ChromeOptions aligned with Visual Loop Studio."""
+    resolved_profile = Path(profile_dir).resolve()
+    resolved_profile.mkdir(parents=True, exist_ok=True)
+
+    options = webdriver.ChromeOptions()
+    options.add_argument(f"--user-data-dir={resolved_profile}")
+    options.add_argument("--remote-debugging-port=0")
+    options.add_argument("--no-first-run")
+    options.add_argument("--no-default-browser-check")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-session-crashed-bubble")
+    options.add_argument("--force-renderer-accessibility")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument(
+        "--disable-features=SignInProfileCreation,ChromeSignInBubble,ProfilePicker,IdentityConsistency"
+    )
+    options.add_argument("--disable-signin-promo")
+    options.add_argument("--disable-notifications")
+    options.add_argument("--log-level=3")
+
+    if headless and not offscreen_fallback:
+        options.add_argument("--headless=new")
+        options.add_argument("--disable-gpu")
+        options.add_argument("--window-size=1920,1080")
+    elif offscreen_fallback:
+        options.add_argument("--disable-gpu")
+        options.add_argument("--window-size=1920,1080")
+        options.add_argument("--window-position=-32000,-32000")
+        options.add_argument("--disable-extensions")
+    else:
+        options.add_argument("--start-maximized")
+
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("useAutomationExtension", False)
+
+    prefs: dict[str, Any] = {
+        "signin.allowed": False,
+        "credentials_enable_service": False,
+        "profile.password_manager_enabled": False,
+    }
+    if download_dir is not None:
+        dl = Path(download_dir).resolve()
+        dl.mkdir(parents=True, exist_ok=True)
+        prefs.update(
+            {
+                "download.default_directory": str(dl),
+                "download.prompt_for_download": False,
+                "download.directory_upgrade": True,
+                "safebrowsing.enabled": True,
+            }
+        )
+    options.add_experimental_option("prefs", prefs)
+    options.page_load_strategy = "eager"
+    return options
+
+
+def _launch_muse_chrome(options: webdriver.ChromeOptions):
+    """Launch Chrome for Muse via Selenium Manager first, then matching fallbacks."""
+    last_exc: Exception | None = None
+    with _MUSE_DRIVER_START_LOCK:
+        try:
+            return webdriver.Chrome(options=options)
+        except TaskStopped:
+            raise
+        except Exception as exc:
+            if _is_chrome_startup_crash(exc):
+                raise
+            last_exc = exc
+            logger.warning("Selenium Manager Chrome launch failed for Muse; trying fallback drivers: {}", exc)
+
+        bundled_driver = _bundled_chromedriver()
+        chrome_major = _chrome_major_version()
+        driver_major = _driver_major_version(bundled_driver) if bundled_driver else None
+        if bundled_driver and chrome_major is not None and driver_major == chrome_major:
+            try:
+                return webdriver.Chrome(service=Service(str(bundled_driver)), options=options)
+            except TaskStopped:
+                raise
+            except Exception as exc:
+                if _is_chrome_startup_crash(exc):
+                    raise
+                last_exc = exc
+                logger.warning("Bundled ChromeDriver failed for Muse; falling back: {}", exc)
+
+        try:
+            wdm_driver = _valid_webdriver_executable(ChromeDriverManager().install())
+            return webdriver.Chrome(service=Service(str(wdm_driver)), options=options)
+        except TaskStopped:
+            raise
+        except Exception as exc:
+            if last_exc is not None:
+                raise exc from last_exc
+            raise
+
+
+def _quit_muse_driver(driver: Any) -> None:
+    """Quit driver, unregister from task runtime, and remove any temporary profile."""
+    if driver is None:
+        return
+    temp_profile = getattr(driver, "_muse_temp_profile_dir", None)
+    try:
+        driver.quit()
+    except Exception:
+        pass
+    try:
+        unregister_driver(driver)
+    except Exception:
+        pass
+    if temp_profile is not None:
+        shutil.rmtree(temp_profile, ignore_errors=True)
+
+
 def _create_muse_driver(
     profile_dir: Path,
     download_dir: Path | None = None,
     *,
     headless: bool = True,
 ):
-    profile_dir = Path(profile_dir).resolve()
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    options = webdriver.ChromeOptions()
-    options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    options.add_experimental_option("useAutomationExtension", False)
-    options.add_argument("--log-level=3")
-    options.add_argument("--disable-notifications")
-    options.add_argument("--no-first-run")
-    options.add_argument("--no-default-browser-check")
-    options.add_argument(f"--user-data-dir={profile_dir}")
-    if headless:
-        options.add_argument("--headless=new")
-        options.add_argument("--window-size=1600,1000")
-        options.add_argument("--disable-gpu")
-    if download_dir is not None:
-        dl = Path(download_dir).resolve()
-        dl.mkdir(parents=True, exist_ok=True)
-        options.add_experimental_option(
-            "prefs",
-            {
-                "download.default_directory": str(dl),
-                "download.prompt_for_download": False,
-                "download.directory_upgrade": True,
-                "safebrowsing.enabled": True,
-            },
-        )
+    resolved_profile = Path(profile_dir).resolve()
+    resolved_profile.mkdir(parents=True, exist_ok=True)
+    _clean_chrome_profile_locks(resolved_profile)
 
-    bundled_driver = _bundled_chromedriver()
-    chrome_major = _chrome_major_version()
-    driver_major = _driver_major_version(bundled_driver) if bundled_driver else None
-    if bundled_driver and (chrome_major is None or driver_major == chrome_major):
+    attempts: list[tuple[Path | None, bool, bool, bool]] = [
+        (resolved_profile, headless, False, False),
+        (None, headless, False, True),
+    ]
+    if headless:
+        attempts.append((None, False, True, True))
+
+    driver = None
+    last_crash: Exception | None = None
+    for idx, (candidate_profile, use_headless, offscreen_fallback, is_temp) in enumerate(attempts):
+        active_profile = (
+            Path(tempfile.mkdtemp(prefix="muse_profile_"))
+            if candidate_profile is None
+            else candidate_profile
+        )
+        options = _build_muse_chrome_options(
+            active_profile,
+            download_dir=download_dir,
+            headless=use_headless,
+            offscreen_fallback=offscreen_fallback,
+        )
         try:
-            return register_driver(
-                webdriver.Chrome(service=Service(str(bundled_driver)), options=options)
-            )
+            driver = _launch_muse_chrome(options)
+            if is_temp:
+                try:
+                    driver._muse_temp_profile_dir = active_profile
+                except Exception:
+                    pass
+            break
         except TaskStopped:
+            if is_temp:
+                shutil.rmtree(active_profile, ignore_errors=True)
             raise
         except Exception as exc:
-            logger.warning("Bundled ChromeDriver failed for Muse; falling back: {}", exc)
+            if is_temp:
+                shutil.rmtree(active_profile, ignore_errors=True)
+            if not _is_chrome_startup_crash(exc) or idx == len(attempts) - 1:
+                raise
+            last_crash = exc
+            logger.warning(
+                "Muse Chrome startup failed (attempt {}/{}); retrying with clean recovery profile: {}",
+                idx + 1,
+                len(attempts),
+                exc,
+            )
 
-    return register_driver(
-        webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
-    )
+    if driver is None:
+        assert last_crash is not None
+        raise last_crash
+
+    register_driver(driver)
+    try:
+        driver.set_page_load_timeout(35)
+    except Exception:
+        pass
+    try:
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+                "source": (
+                    "Object.defineProperty(navigator, 'webdriver', {"
+                    "get: () => undefined"
+                    "});"
+                )
+            },
+        )
+    except Exception:
+        pass
+    if download_dir is not None:
+        try:
+            driver.execute_cdp_cmd(
+                "Page.setDownloadBehavior",
+                {
+                    "behavior": "allow",
+                    "downloadPath": str(Path(download_dir).resolve()),
+                },
+            )
+        except Exception:
+            pass
+    return driver
 
 
 def inject_cookies_to_driver(
@@ -896,36 +1192,82 @@ def fill_muse_chat_prompt(driver: Any, text: str) -> bool:
 
 
 def submit_muse_chat_prompt(driver: Any) -> bool:
-    """Click the Send/Generate button on Muse without hitting Stop/Cancel/Delete."""
+    """Click the Send/Generate button on Muse or submit via Enter without hitting Stop/Cancel."""
     try:
         clicked = bool(
             driver.execute_script(
                 """
-                const isSidebar = el => !!el.closest("aside,nav,[data-testid*='sidebar' i],[data-testid*='timeline' i],[data-testid*='history' i]");
-                const isChat = el => !!el.closest("[data-message-item='true'],[data-message-role],[data-message-group-id]");
-                const isStop = el => /stop|dừng|cancel|hủy|abort|delete|xóa/i.test(
-                    ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase()
-                );
+                const isInsideSidebar = el => !!el.closest("aside,nav,[data-testid*='sidebar' i],[data-testid*='timeline' i],[data-testid*='history' i]");
+                const isInsideChat = el => !!el.closest("[data-message-item='true'],[data-message-role],[data-message-group-id]");
+                const isStopOrCancel = el => {
+                    if (!el) return false;
+                    const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
+                    return /stop|dừng|cancel|hủy|abort|delete|xóa/i.test(label);
+                };
+                const triggerClick = el => {
+                    if (!el || isStopOrCancel(el)) return false;
+                    try { el.focus(); } catch (e) {}
+                    try { el.click(); } catch (e) {}
+                    return true;
+                };
+
                 const selectors = [
                     'button[aria-label="Send" i]',
+                    'button[aria-label*="send message" i]',
                     'button[aria-label*="send" i]',
                     'button[aria-label*="tạo" i]',
                     'button[aria-label*="gửi" i]',
+                    'button[aria-label*="create" i]',
                     'button[aria-label*="generate" i]',
+                    'button[type="submit"][aria-label*="send" i]',
+                    'button[type="submit"]',
                     'button[data-testid*="send" i]',
                     'button[data-testid*="generate" i]',
-                    'button[type="submit"]'
+                    'button[data-testid*="create" i]'
                 ];
                 for (const sel of selectors) {
                     const btns = [...document.querySelectorAll(sel)].filter(b => {
-                        if (isSidebar(b) || isChat(b) || isStop(b)) return false;
+                        if (isInsideSidebar(b) || isInsideChat(b) || isStopOrCancel(b)) return false;
                         const r = b.getBoundingClientRect();
                         return r.width > 0 && r.height > 0 && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
                     });
                     if (btns.length) {
-                        const target = btns[btns.length - 1];
-                        try { target.focus(); target.click(); return true; } catch (e) {}
+                        return triggerClick(btns[btns.length - 1]);
                     }
+                }
+
+                const textareas = [...document.querySelectorAll('textarea,[contenteditable="true"]')].filter(t => {
+                    if (isInsideSidebar(t) || isInsideChat(t)) return false;
+                    const r = t.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                });
+                if (textareas.length) {
+                    const ta = textareas[textareas.length - 1];
+                    const container = ta.closest('form,[data-testid*="composer" i],div.relative,div') || ta.parentElement;
+                    if (container) {
+                        const btns = [...container.querySelectorAll('button,[role="button"]')].filter(b => {
+                            if (b === ta || isInsideSidebar(b) || isInsideChat(b) || isStopOrCancel(b)) return false;
+                            const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                            if (/attach|upload|file|image|add|close|dismiss|preview|stop|dừng|cancel|hủy|xóa/i.test(aria)) return false;
+                            const r = b.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0 && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+                        });
+                        const sendBtn = btns.find(b => {
+                            if (isStopOrCancel(b)) return false;
+                            const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                            const type = (b.getAttribute('type') || '').toLowerCase();
+                            return /send|submit|create|generate|tạo|gửi/i.test(aria) || type === 'submit' || Boolean(b.querySelector('svg path,svg'));
+                        });
+                        if (sendBtn && !isStopOrCancel(sendBtn)) {
+                            return triggerClick(sendBtn);
+                        }
+                    }
+                    try {
+                        ta.focus();
+                        const evt = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true });
+                        ta.dispatchEvent(evt);
+                        return true;
+                    } catch (e) {}
                 }
                 return false;
                 """
@@ -935,7 +1277,48 @@ def submit_muse_chat_prompt(driver: Any) -> bool:
             return True
     except Exception:
         pass
-    return _click_by_text(driver, ("send", "generate", "create video", "create", "gửi", "tạo video"))
+
+    if _click_by_text(driver, ("send", "generate", "create video", "create", "gửi", "tạo video", "tạo")):
+        return True
+
+    for sel in (
+        "button[aria-label*='send' i]",
+        "button[data-testid*='send' i]",
+        "button[type='submit']",
+    ):
+        for btn in reversed(_find(driver, "css selector", sel)):
+            if _clickable(btn):
+                lbl = (_attr(btn, "aria-label") + " " + _text(btn))
+                if re.search(r"stop|dừng|cancel|hủy|xóa", lbl, re.I):
+                    continue
+                try:
+                    btn.click()
+                    return True
+                except Exception:
+                    try:
+                        driver.execute_script("arguments[0].click();", btn)
+                        return True
+                    except Exception:
+                        pass
+
+    try:
+        for sel in (
+            "textarea[aria-label='Message']",
+            "textarea[placeholder='Message']",
+            "[data-testid*='composer' i] textarea",
+            "textarea",
+            "[contenteditable='true']",
+        ):
+            for ta in reversed(_find(driver, "css selector", sel)):
+                if _clickable(ta):
+                    try:
+                        ta.send_keys(Keys.RETURN)
+                        return True
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return False
 
 
 def mark_dom_pre_submit(driver: Any, seq: int) -> set[str]:
@@ -1204,6 +1587,21 @@ def download_muse_video_file(
     return False
 
 
+def _has_muse_login_button(page_lower: str) -> bool:
+    return any(
+        b in page_lower
+        for b in ("log in with google", "sign in with google", ">log in<", ">sign in<")
+    )
+
+
+def _has_visible_muse_app_selector(driver: Any) -> bool:
+    return any(
+        _visible(el)
+        for sel in MUSE_APP_SELECTORS
+        for el in _find(driver, "css selector", sel)
+    )
+
+
 def check_single_cookie_account(
     account: MuseCookieAccount,
     *,
@@ -1214,13 +1612,13 @@ def check_single_cookie_account(
     if not account.cookies:
         return False, account.email, "Không có cookie để kiểm tra"
 
-    profile_dir = get_data_dir() / "muse_profiles" / f"check_{account.account_id}"
+    temp_check_dir = Path(tempfile.mkdtemp(prefix="muse_check_"))
     driver = None
     try:
         driver = (
-            driver_factory(profile_dir)
+            driver_factory(temp_check_dir)
             if driver_factory
-            else _create_muse_driver(profile_dir, headless=headless)
+            else _create_muse_driver(temp_check_dir, headless=headless)
         )
         inject_cookies_to_driver(driver, account.cookies, target_url=MUSE_DEFAULT_URL)
         started = time.monotonic()
@@ -1231,40 +1629,43 @@ def check_single_cookie_account(
             check_stopped()
             if _hostname(getattr(driver, "current_url", "")) == "muse.ai":
                 page_lower = str(getattr(driver, "page_source", "") or "").lower()
-                has_login = any(
-                    b in page_lower
-                    for b in ("log in with google", "sign in with google", ">log in<", ">sign in<")
-                )
-                if not has_login and any(
-                    _visible(el)
-                    for sel in MUSE_APP_SELECTORS
-                    for el in _find(driver, "css selector", sel)
-                ):
+                if not _has_muse_login_button(page_lower) and _has_visible_muse_app_selector(driver):
                     is_active = True
                     break
             time.sleep(0.5)
 
+        if not is_active and _hostname(getattr(driver, "current_url", "")) == "muse.ai":
+            page_lower = str(getattr(driver, "page_source", "") or "").lower()
+            if not _has_muse_login_button(page_lower) and any(
+                k in page_lower for k in ("dashboard", "videos", "workspace")
+            ):
+                is_active = True
+
         if not is_active:
             return False, detected_email, "Hết hạn hoặc chưa đăng nhập"
 
-        recent = get_muse_recent_text(driver)
-        if is_muse_suspended_text(recent):
-            return False, detected_email, "Tài khoản bị khóa / chặn"
-        if is_muse_disconnected_text(recent):
-            return False, detected_email, "Đã ngắt kết nối Muse"
-        if is_muse_quota_exhausted(recent):
-            return False, detected_email, "Tài khoản đã hết lượt tạo video"
+        if not detected_email:
+            detected_email = extract_email_from_muse_page(driver)
+
+        try:
+            page_text = str(driver.execute_script("return (document.body.innerText || '').slice(0, 10000);") or "")
+        except Exception:
+            page_text = ""
+        if not page_text:
+            page_text = str(getattr(driver, "page_source", "") or "")
+
+        if is_muse_suspended_text(page_text):
+            return False, detected_email, "Lỗi: Tài khoản bị khóa / chặn"
+        if is_muse_disconnected_text(page_text):
+            return False, detected_email, "Lỗi: Đã ngắt kết nối Muse"
         return True, detected_email, "Đang hoạt động"
     except TaskStopped:
         raise
     except Exception as exc:
         return False, account.email, f"Lỗi kiểm tra: {exc}"
     finally:
-        if driver is not None:
-            try:
-                driver.quit()
-            except Exception:
-                pass
+        _quit_muse_driver(driver)
+        shutil.rmtree(temp_check_dir, ignore_errors=True)
 
 
 class _SingleMuseCookieSession:
@@ -1305,6 +1706,15 @@ class _SingleMuseCookieSession:
             inject_cookies_to_driver(driver, self.account.cookies, target_url=MUSE_DEFAULT_URL)
             time.sleep(2.0)
             dismiss_muse_popups(driver)
+            if not self.account.email:
+                found_email = extract_email_from_muse_page(driver)
+                if found_email:
+                    self.account.email = found_email
+
+            page_lower = str(getattr(driver, "page_source", "") or "").lower()
+            if _has_muse_login_button(page_lower) and not _has_visible_muse_app_selector(driver):
+                raise MuseAccountExpiredError("Cookie Muse hết hạn hoặc chưa đăng nhập.")
+
             init_text = get_muse_recent_text(driver)
             if is_muse_suspended_text(init_text):
                 raise MuseAccountExpiredError("Tài khoản Muse đã bị khóa hoặc chặn.")
@@ -1316,14 +1726,17 @@ class _SingleMuseCookieSession:
                 if is_muse_disconnected_text(init_text):
                     raise MuseAccountExpiredError("Muse báo đã ngắt kết nối; cookie hết hạn.")
             if is_muse_quota_exhausted(init_text):
-                raise MuseAccountExhaustedError("Tài khoản Muse đã hết lượt tạo video.")
+                logger.info(
+                    "Tài khoản Muse {} có cảnh báo quota/credit trên trang, vẫn tiếp tục gửi prompt...",
+                    self.account.name,
+                )
             self.driver = driver
             return driver
         except Exception:
-            try:
-                driver.quit()
-            except Exception:
-                pass
+            _quit_muse_driver(driver)
+            shutil.rmtree(download_dir, ignore_errors=True)
+            if self.download_dir == download_dir:
+                self.download_dir = None
             raise
 
     def generate(
@@ -1354,6 +1767,42 @@ class _SingleMuseCookieSession:
         time.sleep(1.0)
         submit_muse_chat_prompt(driver)
         time.sleep(1.5)
+
+        still_in_composer = False
+        try:
+            still_in_composer = bool(
+                driver.execute_script(
+                    """
+                    const prompt = (arguments[0] || '').slice(0, 30).trim().toLowerCase();
+                    if (!prompt) return false;
+                    const inChat = [...document.querySelectorAll('[data-message-item="true"],[data-message-role],[data-message-group-id],[class*="message" i]')].some(m => {
+                        return (m.innerText || '').toLowerCase().includes(prompt);
+                    });
+                    if (inChat) return false;
+                    const tas = [...document.querySelectorAll('textarea,[contenteditable="true"]')].filter(
+                        t => !t.closest('aside,nav,[data-testid*="sidebar" i],[data-testid*="history" i]')
+                    );
+                    return tas.some(t => {
+                        const val = (t.value || t.innerText || '').trim().toLowerCase();
+                        return val.length > 20 && val.includes(prompt);
+                    });
+                    """,
+                    prompt,
+                )
+            )
+        except Exception:
+            pass
+
+        if still_in_composer:
+            for ta in reversed(_find(driver, "css selector", "textarea,[contenteditable='true']")):
+                if _clickable(ta):
+                    try:
+                        ta.send_keys(Keys.RETURN)
+                        break
+                    except Exception:
+                        pass
+            time.sleep(1.0)
+
         anchor_submitted_prompt(driver, seq)
 
         post_text = get_muse_recent_text(driver)
@@ -1372,6 +1821,18 @@ class _SingleMuseCookieSession:
             if on_progress:
                 on_progress(f"[{self.account.name}] Muse AI đang tạo video ({elapsed}s)…")
             dismiss_muse_popups(driver)
+            try:
+                driver.execute_script(
+                    """
+                    window.scrollTo(0, document.body.scrollHeight);
+                    const scrollers = document.querySelectorAll('[data-testid*="scroll" i], [class*="scroll" i], main, [role="main"]');
+                    scrollers.forEach(s => { try { s.scrollTop = s.scrollHeight; } catch (e) {} });
+                    const w = [...document.querySelectorAll('[data-hatch-video-wrapper],[data-hatch-video-src],video')].pop();
+                    if (w) w.scrollIntoView({block: 'center'});
+                    """
+                )
+            except Exception:
+                pass
             poll_text = get_muse_recent_text(driver)
             if is_muse_suspended_text(poll_text):
                 raise MuseAccountExpiredError("Tài khoản Muse bị khóa/chặn.")
@@ -1420,12 +1881,8 @@ class _SingleMuseCookieSession:
         return Path(output_path)
 
     def close(self) -> None:
-        if self.driver is not None:
-            try:
-                self.driver.quit()
-            except Exception:
-                pass
-            self.driver = None
+        _quit_muse_driver(self.driver)
+        self.driver = None
         if self.download_dir is not None and self.download_dir.exists():
             shutil.rmtree(self.download_dir, ignore_errors=True)
             self.download_dir = None
@@ -1451,13 +1908,22 @@ class MuseCookieVideoGenerator:
 
     def _candidate_accounts(self) -> list[MuseCookieAccount]:
         accounts = [a for a in self.store.all() if a.enabled and a.cookies]
-        usable = [
-            a
-            for a in accounts
-            if a.status not in {"expired", "quota", "error"}
-        ]
-        # Prefer verified active accounts first, then unchecked
-        usable.sort(key=lambda a: (0 if a.status == "active" else 1, a.name.casefold()))
+        usable = []
+        for a in accounts:
+            if a.status in {"expired", "quota"}:
+                continue
+            if a.status == "error" and (
+                is_muse_suspended_text(a.status_message)
+                or is_muse_disconnected_text(a.status_message)
+            ):
+                continue
+            usable.append(a)
+        usable.sort(
+            key=lambda a: (
+                0 if a.status == "active" else (1 if a.status == "unchecked" else 2),
+                a.name.casefold(),
+            )
+        )
         return usable
 
     def _open_session(self, account: MuseCookieAccount) -> Any:

@@ -27,8 +27,6 @@ from src.audio_recovery import (
 from src.audio_description_recovery import enabled_audio_types
 from src.registry_lifecycle import filter_registry_videos
 from src.utils import get_channels_info
-from src.video_scan_dates import scan_date_label, validate_scan_start_date
-from web.components.common import create_scan_date_input, create_scan_date_type_select
 from web.theme import app_card, section_header
 
 
@@ -45,7 +43,7 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
         if period.isdigit():
             options["max_days"] = int(period)
         elif period == "expired":
-            options["min_days"] = 20
+            options["expired_only"] = True
         elif period == "custom":
             options.update(min_days=applied_filter.get("min_days"),
                            max_days=applied_filter.get("max_days"),
@@ -120,10 +118,6 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
                 )
             if video_scope.value != preferences["video_scan_scope"]:
                 video_scope.set_value(preferences["video_scan_scope"])
-            if scan_date_input.value != preferences["scan_start_date"]:
-                scan_date_input.value = preferences["scan_start_date"]
-            if scan_date_type_select.value != preferences["scan_date_type"]:
-                scan_date_type_select.value = preferences["scan_date_type"]
         finally:
             preference_sync["active"] = False
 
@@ -157,13 +151,15 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
                     + (item.get("dubbed_last_error") or "Đang chờ bổ sung/xác nhận audio ngôn ngữ")
                 ),
                 "status": "Active" if item["enabled"] else "Deactive",
+                "published_date": datetime.fromtimestamp(item["published_at"]).strftime("%d/%m/%Y %H:%M")
+                    if item.get("published_at") else "Chưa công khai",
                 "added_date": datetime.fromtimestamp(item["added_at"]).strftime("%d/%m/%Y %H:%M")
                     if item.get("added_at") else "Không rõ",
-                "age_label": f'{item["age_days"]} ngày' + (" · mốc ước tính" if item.get("date_estimated") else "")
-                    if item.get("age_days") is not None else "Không rõ",
+                "age_label": f'{item["age_days"]} ngày'
+                    if item.get("age_days") is not None else "Chờ công khai",
                 "inactive_reason": (
                     "" if item["enabled"]
-                    else "Đã hết hạn tự động 20 ngày" if item.get("expired")
+                    else "Đã quá 20 ngày kể từ khi công khai" if item.get("expired")
                     else "Video đã Deactive" if not item["video_enabled"]
                     else "Auto Registry đang tắt" if not enabled
                     else "Kênh chưa được phép tự động quét" if not item["channel_enabled"]
@@ -201,8 +197,6 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
             f' · {concurrency_label}'
             f' · {RECOVERY_VIDEO_SCOPE_LABELS[preferences["video_scan_scope"]]}'
             f' · {sum(item.get("processing_warning_count", 0) for item in channel_items)} audio quá 2 giờ chờ thay lại'
-            + (f' · {scan_date_label(preferences["scan_start_date"], date_type=preferences["scan_date_type"])}'
-               if preferences["scan_start_date"] else "")
         )
 
     def toggle_registry() -> None:
@@ -262,34 +256,6 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
             type="positive",
         )
 
-    def change_scan_start_date(event) -> None:
-        if preference_sync["active"]:
-            return
-        try:
-            value = validate_scan_start_date(event.value)
-        except ValueError as exc:
-            refresh()
-            ui.notify(str(exc), type="warning")
-            return
-        if not set_audio_recovery_scan_preferences(scan_start_date=value):
-            refresh()
-            ui.notify("Không thể lưu ngày bắt đầu quét.", type="negative")
-            return
-        refresh()
-        if on_change is not None:
-            on_change()
-
-    def change_scan_date_type(event) -> None:
-        if preference_sync["active"]:
-            return
-        if not set_audio_recovery_scan_preferences(scan_date_type=event.value):
-            refresh()
-            ui.notify("Không thể lưu loại ngày quét.", type="negative")
-            return
-        refresh()
-        if on_change is not None:
-            on_change()
-
     def set_items_enabled(
         scope: str, enabled: bool, items: list[dict] | None = None
     ) -> None:
@@ -299,7 +265,7 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
             ui.notify("Hãy tick chọn kênh hoặc video cần thay đổi.", type="info")
             return
         if scope == "videos" and enabled and any(row.get("expired") for row in selected):
-            ui.notify("Video đã hết hạn 20 ngày không thể Active lại. Hãy bỏ chọn các video hết hạn.", type="warning")
+            ui.notify("Video đã quá 20 ngày công khai không thể Active lại. Hãy bỏ chọn các video hết hạn.", type="warning")
             return
         channel_ids = []
         video_ids_by_channel = {}
@@ -414,23 +380,23 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
                 filter_controls["query"] = ui.input("Tìm tên video, nhạc, ID hoặc tên kênh",
                     on_change=change_filter).props("outlined dense clearable debounce=250").classes("w-full sm:w-80")
                 today = date.today()
-                periods = {"all": "Từ khi thêm âm · tất cả", "1": "24 giờ qua", "7": "7 ngày qua",
+                periods = {"all": "Từ khi công khai · tất cả", "1": "24 giờ qua", "7": "7 ngày qua",
                            "20": "20 ngày qua", "28": "28 ngày qua", "90": "90 ngày qua",
-                           "365": "365 ngày qua", "expired": "Từ 20 ngày trở lên", "custom": "Tùy chọn khác"}
+                           "365": "365 ngày qua", "expired": "Quá 20 ngày (đã hết hạn)", "custom": "Tùy chọn khác"}
                 for year in (today.year, today.year - 1):
                     periods[f"year:{year}"] = str(year)
                 for offset in range(12):
                     month_index = today.year * 12 + today.month - 1 - offset
                     year, month = divmod(month_index, 12)
                     periods[f"month:{year:04d}-{month + 1:02d}"] = f"Tháng {month + 1}/{year}"
-                filter_controls["period"] = ui.select(periods, value="all", label="Thời gian từ lúc thêm âm",
+                filter_controls["period"] = ui.select(periods, value="all", label="Thời gian từ lúc công khai",
                     on_change=change_filter).props("outlined dense").classes("w-64")
                 filter_controls["min_days"] = ui.number("Từ (ngày)", value=None, min=0,
                     on_change=change_filter).props("outlined dense clearable").classes("w-36")
                 filter_controls["max_days"] = ui.number("Ít hơn (ngày)", value=None, min=0,
                     on_change=change_filter).props("outlined dense clearable").classes("w-36")
-                filter_controls["start_date"] = ui.input("Thêm âm từ ngày", on_change=change_filter).props("type=date outlined dense clearable")
-                filter_controls["end_date"] = ui.input("Thêm âm đến ngày", on_change=change_filter).props("type=date outlined dense clearable")
+                filter_controls["start_date"] = ui.input("Công khai từ ngày", on_change=change_filter).props("type=date outlined dense clearable")
+                filter_controls["end_date"] = ui.input("Công khai đến ngày", on_change=change_filter).props("type=date outlined dense clearable")
                 for key in ("min_days", "max_days", "start_date", "end_date"):
                     filter_controls[key].set_visibility(False)
             with ui.row().classes("w-full items-center gap-2"):
@@ -552,7 +518,7 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
             "Bật một công tắc để xử lý riêng loại đó; bật cả hai để sửa audio lỗi/thiếu rồi bổ sung mô tả cho từng ngôn ngữ. "
             "Audio ngôn ngữ đã dùng được luôn được giữ nguyên. "
             "Tắt cả hai để ngừng xử lý audio. Lựa chọn được lưu khi mở lại ứng dụng. "
-            "Tool tự tìm file nhạc đầy đủ đã ghép đúng video; video đã đủ các loại audio đang bật sẽ được bỏ qua."
+            "Tool tự tìm file nhạc đầy đủ đã ghép đúng video; tự kiểm tra lại định kỳ mỗi 15 phút để phát hiện track bị YouTube xóa/lỗi."
         ).classes("text-label-m text-muted")
         ui.label("Chế độ quét song song").classes("text-body-s font-medium")
         concurrency_mode_toggle = ui.toggle(
@@ -570,11 +536,9 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
             value=RECOVERY_VIDEO_SCOPE_PUBLIC,
             on_change=change_video_scope,
         ).props("no-caps").classes("w-full")
-        with ui.row().classes("items-start gap-3 flex-wrap"):
-            scan_date_input = create_scan_date_input(on_change=change_scan_start_date)
-            scan_date_type_select = create_scan_date_type_select(on_change=change_scan_date_type)
         ui.label(
             "Chọn video công khai, video đang chờ đến lịch công khai hoặc cả hai. "
+            "Mỗi kênh tự động quét các video trong 20 ngày gần nhất kể từ khi công khai (và video đang lên lịch nếu được chọn). "
             "Lựa chọn áp dụng từ vòng quét tiếp theo và được lưu khi mở lại ứng dụng."
         ).classes("text-label-m text-muted")
         ui.label(
@@ -593,9 +557,9 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
             "được bỏ qua. Deactive video chỉ áp dụng cho ID đó. Trạng thái được lưu "
             "khi đóng và mở lại ứng dụng."
         ).classes("text-label-m text-muted")
-        ui.label("Ưu tiên video mới thêm âm trước. Mỗi video được tự động nạp lại trong 20 ngày; "
-                 "hết hạn sẽ Deactive và vẫn giữ trong danh sách. Bộ lọc dưới đây chỉ lọc danh sách, "
-                 "không thay đổi phạm vi quét. Mục cũ thiếu ngày thêm âm được tính từ lần cập nhật này.").classes("text-label-m text-muted")
+        ui.label("Ưu tiên video công khai mới nhất trước. Mỗi video được tự động theo dõi và nạp lại trong 20 ngày kể từ khi công khai; "
+                 "video quá 20 ngày công khai sẽ tự động Deactive và vẫn giữ trong danh sách. Bộ lọc dưới đây chỉ lọc danh sách, "
+                 "không thay đổi phạm vi quét.").classes("text-label-m text-muted")
         with ui.tabs().classes("w-full") as tabs:
             channel_tab = ui.tab("Theo ID kênh", icon="subscriptions")
             video_tab = ui.tab("Theo ID video", icon="smart_display")
@@ -614,8 +578,9 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
             with ui.tab_panel(video_tab).classes("p-0 pt-3"):
                 create_table("videos", [
                     {"name": "title", "label": "Tên video / nhạc", "field": "title"},
+                    {"name": "published_date", "label": "Ngày công khai", "field": "published_date", "sortable": False},
+                    {"name": "age_days", "label": "Số ngày công khai", "field": "age_days"},
                     {"name": "added_date", "label": "Ngày thêm âm", "field": "added_date", "sortable": False},
-                    {"name": "age_days", "label": "Số ngày đã thêm âm", "field": "age_days"},
                     {"name": "video_id", "label": "Video ID", "field": "video_id", "classes": "font-mono select-text"},
                     {"name": "channel_id", "label": "Channel ID", "field": "channel_id", "classes": "font-mono select-text"},
                     {"name": "name", "label": "Kênh", "field": "name"},

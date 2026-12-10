@@ -34,16 +34,27 @@ def registry_added_at(state, channel_id, video_id):
     return timestamp(metadata.get("added_at")) or timestamp(entry.get("registered_at"))
 
 
-def registry_expired(state, channel_id, video_id, now):
-    added = registry_added_at(state, channel_id, video_id)
+def registry_published_at(state, channel_id, video_id):
     metadata = _video_metadata(state, channel_id, video_id)
-    return bool(timestamp(metadata.get("expired_at"))) or (
-        added is not None and now >= added + AUTO_RECOVERY_SECONDS
+    channel = (state.get("entries") or {}).get(channel_id)
+    entry = channel.get(video_id) if isinstance(channel, dict) else None
+    entry = entry if isinstance(entry, dict) else {}
+    return timestamp(metadata.get("published_at")) or timestamp(entry.get("published_at"))
+
+
+def registry_expired(state, channel_id, video_id, now):
+    published = registry_published_at(state, channel_id, video_id)
+    if published is None:
+        return False
+    metadata = _video_metadata(state, channel_id, video_id)
+    expired_at = timestamp(metadata.get("expired_at"))
+    return (expired_at is not None and now >= expired_at) or (
+        now >= published + AUTO_RECOVERY_SECONDS
     )
 
 
 def sync_registry_metadata(state, now):
-    """Keep the original enrollment date; migrate undated legacy rows once."""
+    """Keep the original enrollment date and track 20-day expiry from publication."""
     old = state.get("registry_metadata")
     old = old if isinstance(old, dict) else {}
     metadata = {}
@@ -61,8 +72,16 @@ def sync_registry_metadata(state, now):
                 registered = timestamp(entry.get("registered_at"))
                 saved.update(added_at=registered or now, date_estimated=registered is None)
             saved["added_at"] = float(saved["added_at"])
-            if now >= saved["added_at"] + AUTO_RECOVERY_SECONDS:
-                saved["expired_at"] = saved["added_at"] + AUTO_RECOVERY_SECONDS
+            published = timestamp(saved.get("published_at")) or timestamp(entry.get("published_at"))
+            if published is not None:
+                saved["published_at"] = float(published)
+                if now >= saved["published_at"] + AUTO_RECOVERY_SECONDS:
+                    saved["expired_at"] = saved["published_at"] + AUTO_RECOVERY_SECONDS
+                else:
+                    saved.pop("expired_at", None)
+            else:
+                saved.pop("published_at", None)
+                saved.pop("expired_at", None)
             metadata.setdefault(channel_id, {})[video_id] = saved
     changed = metadata != old or "registry_metadata" not in state
     state["registry_metadata"] = metadata
@@ -71,8 +90,15 @@ def sync_registry_metadata(state, now):
 
 def newest_registry_video_ids(state, channel_id, entries):
     # Reverse insertion order breaks equal timestamps in favor of the latest row.
-    return sorted(reversed(list(entries)), key=lambda video_id:
-                  registry_added_at(state, channel_id, video_id) or 0, reverse=True)
+    return sorted(
+        reversed(list(entries)),
+        key=lambda video_id: (
+            registry_published_at(state, channel_id, video_id)
+            or registry_added_at(state, channel_id, video_id)
+            or 0
+        ),
+        reverse=True,
+    )
 
 
 def registry_title(entry):
@@ -84,24 +110,30 @@ def _search_text(value):
 
 
 def filter_registry_videos(rows, *, query="", min_days=None, max_days=None,
-                           start_date="", end_date="", now):
-    """Intersect title/ID/channel search, elapsed-day range and local dates."""
+                           start_date="", end_date="", expired_only=False, now):
+    """Intersect title/ID/channel search, expiry, elapsed-day range and local dates."""
     needle = _search_text(query)
     result = []
     for row in rows:
         if needle and needle not in _search_text(" ".join(str(row.get(field) or "")
                 for field in ("title", "video_id", "channel_id", "name", "audio_path"))):
             continue
-        added = timestamp(row.get("added_at"))
+        if expired_only and not row.get("expired"):
+            continue
+        reference = (
+            timestamp(row.get("published_at"))
+            if "published_at" in row
+            else timestamp(row.get("added_at"))
+        )
         if any(value not in (None, "") for value in (min_days, max_days, start_date, end_date)):
-            if added is None:
+            if reference is None:
                 continue
-            age = max(0, now - added) / DAY_SECONDS
+            age = max(0, now - reference) / DAY_SECONDS
             if min_days is not None and age < float(min_days):
                 continue
             if max_days is not None and age >= float(max_days):
                 continue
-            local_date = datetime.fromtimestamp(added).date().isoformat()
+            local_date = datetime.fromtimestamp(reference).date().isoformat()
             if start_date and local_date < start_date or end_date and local_date > end_date:
                 continue
         result.append(row)

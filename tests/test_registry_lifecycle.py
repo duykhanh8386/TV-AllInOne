@@ -4,6 +4,7 @@ from datetime import datetime
 from unittest.mock import patch
 
 from src import audio_recovery as recovery
+from src.audio_recovery import _get_registered_video_scan_statuses
 from src.registry_lifecycle import (
     AUTO_RECOVERY_SECONDS, DAY_SECONDS, filter_registry_videos,
     newest_registry_video_ids, registry_expired, sync_registry_metadata,
@@ -21,15 +22,16 @@ class RegistryLifecycleTests(fixtures.RegistryStorage, unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
 
-    def enroll(self, video="new", *, age=0):
+    def enroll(self, video="new", *, age=0, published_age=0):
         self.assertTrue(recovery.register_audio_recovery(
             channel_id="channel-a", video_id=video, audio_path=f"{video}.mp3",
             languages=["en"], repeat_times=1, extra_minutes=0,
             registered_at=NOW-age*DAY_SECONDS,
+            published_at=None if published_age is None else NOW-published_age*DAY_SECONDS,
         ))
 
     def test_expiry_boundary_disables_without_losing_data_and_survives_restart(self):
-        self.enroll(age=20)
+        self.enroll(age=25, published_age=20)
         state = recovery.get_audio_recovery_state()
         self.assertFalse(recovery.is_audio_recovery_video_enabled("channel-a", "new"))
         row = next(row for row in recovery.get_audio_recovery_registry_items()[1] if row["video_id"] == "new")
@@ -44,34 +46,46 @@ class RegistryLifecycleTests(fixtures.RegistryStorage, unittest.TestCase):
         self.assertEqual(restored["registry_metadata"]["channel-a"]["new"]["expired_at"], NOW)
 
     def test_under_twenty_days_stays_active_and_re_registration_never_renews(self):
-        self.enroll(age=19.999)
+        self.enroll(age=30, published_age=19.999)
         self.assertTrue(recovery.is_audio_recovery_video_enabled("channel-a", "new"))
-        original = recovery.get_audio_recovery_state()["registry_metadata"]["channel-a"]["new"]["added_at"]
-        self.enroll(age=0)
-        self.assertEqual(recovery.get_audio_recovery_state()["registry_metadata"]["channel-a"]["new"]["added_at"], original)
+        original = recovery.get_audio_recovery_state()["registry_metadata"]["channel-a"]["new"]["published_at"]
+        self.enroll(age=0, published_age=0)
+        self.assertEqual(recovery.get_audio_recovery_state()["registry_metadata"]["channel-a"]["new"]["published_at"], original)
         with patch("src.audio_recovery.time.time", return_value=original + AUTO_RECOVERY_SECONDS):
             self.assertFalse(recovery.is_audio_recovery_video_enabled("channel-a", "new"))
             self.assertFalse(recovery.set_audio_recovery_items_enabled(enabled=True, video_ids_by_channel={"channel-a": ["new"]}))
 
-    def test_legacy_unknown_dates_start_one_persisted_window_and_keep_entries_intact(self):
-        first = recovery.get_audio_recovery_state()
-        self.assertEqual(first["entries"], self.original_entries)
-        self.assertTrue(first["registry_metadata"]["channel-a"]["video-shared"]["date_estimated"])
-        with patch("src.audio_recovery.time.time", return_value=NOW + DAY_SECONDS):
-            second = recovery.get_audio_recovery_state()
-        self.assertEqual(first["registry_metadata"], second["registry_metadata"])
+    def test_scheduled_video_stays_active_until_twenty_days_after_going_public(self):
+        self.enroll(video="scheduled", age=30, published_age=None)
+        self.assertTrue(recovery.is_audio_recovery_video_enabled("channel-a", "scheduled"))
+        row = next(row for row in recovery.get_audio_recovery_registry_items()[1] if row["video_id"] == "scheduled")
+        self.assertFalse(row["expired"])
+        self.assertIsNone(row["published_at"])
+        self.assertIsNone(row["age_days"])
+        recovery._sync_registry_video_metadata("channel-a", published_times={"scheduled": NOW - 5 * DAY_SECONDS}, now=NOW)
+        self.assertTrue(recovery.is_audio_recovery_video_enabled("channel-a", "scheduled"))
+        with patch("src.audio_recovery.time.time", return_value=NOW + 15 * DAY_SECONDS):
+            self.assertFalse(recovery.is_audio_recovery_video_enabled("channel-a", "scheduled"))
+
+    def test_legacy_added_at_expiry_is_cleared_until_publication_date_is_known(self):
+        state = recovery.get_audio_recovery_state()
+        state["registry_metadata"]["channel-a"]["video-shared"]["added_at"] = NOW - 30 * DAY_SECONDS
+        state["registry_metadata"]["channel-a"]["video-shared"]["expired_at"] = NOW - 10 * DAY_SECONDS
+        self.manager.save_state("audio_recovery", state)
+        self.assertTrue(recovery.is_audio_recovery_video_enabled("channel-a", "video-shared"))
+        self.assertNotIn("expired_at", recovery.get_audio_recovery_state()["registry_metadata"]["channel-a"]["video-shared"])
 
     def test_deleted_video_can_start_a_new_window_only_after_explicit_reenrollment(self):
-        self.enroll(age=30)
+        self.enroll(age=30, published_age=30)
         self.assertTrue(recovery.remove_audio_recovery_items(video_ids_by_channel={"channel-a": ["new"]}))
         self.assertNotIn("new", recovery.get_audio_recovery_state()["registry_metadata"]["channel-a"])
-        self.enroll()
+        self.enroll(published_age=0)
         self.assertTrue(recovery.is_audio_recovery_video_enabled("channel-a", "new"))
 
-    def test_newest_first_uses_first_enrollment_dates_and_reverse_insertion_for_ties(self):
-        self.enroll("newest", age=1)
-        self.enroll("oldest", age=5)
-        self.enroll("middle", age=3)
+    def test_newest_first_uses_publication_then_enrollment_dates_and_reverse_insertion_for_ties(self):
+        self.enroll("newest", age=1, published_age=1)
+        self.enroll("oldest", age=5, published_age=5)
+        self.enroll("middle", age=3, published_age=3)
         state = recovery.get_audio_recovery_state()
         entries = {key: state["entries"]["channel-a"][key] for key in ("newest", "oldest", "middle")}
         self.assertEqual(newest_registry_video_ids(state, "channel-a", entries), ["newest", "middle", "oldest"])
@@ -117,7 +131,7 @@ class RegistryDateFilterTests(unittest.TestCase):
 class RegistryLifecycleCycleTests(audio_fixtures.RegistryAudioFixture, unittest.IsolatedAsyncioTestCase):
     async def test_expired_videos_do_not_reach_youtube_even_with_master_disabled_then_enabled(self):
         state = recovery.get_audio_recovery_state()
-        state["registry_metadata"]["channel"]["video"]["added_at"] = NOW - AUTO_RECOVERY_SECONDS
+        state["registry_metadata"]["channel"]["video"]["published_at"] = NOW - AUTO_RECOVERY_SECONDS
         self.manager.save_state("audio_recovery", state)
         with patch("src.audio_recovery.time.time", return_value=NOW):
             recovery.set_audio_recovery_enabled(False)
@@ -128,6 +142,21 @@ class RegistryLifecycleCycleTests(audio_fixtures.RegistryAudioFixture, unittest.
         self.add.assert_not_called()
         self.assertEqual(result["repaired"], 0)
         self.assertIn("video", recovery.get_audio_recovery_state()["entries"]["channel"])
+
+    async def test_public_video_older_than_twenty_days_auto_deactivates_during_visibility_check(self):
+        from types import SimpleNamespace
+
+        rows = [SimpleNamespace(id="video", privacy="VIDEO_PRIVACY_PUBLIC", time_published_seconds=NOW - 21 * DAY_SECONDS)]
+        with (
+            patch("src.audio_recovery.time.time", return_value=NOW),
+            patch("src.audio_recovery._get_registered_video_scan_statuses", side_effect=_get_registered_video_scan_statuses),
+            patch("src.audio_recovery.list_videos_module.list_all_videos", return_value=(rows, None)),
+        ):
+            result = await recovery.run_audio_recovery_cycle(now=NOW)
+            self.assertFalse(recovery.is_audio_recovery_video_enabled("channel", "video"))
+        self.fetch.assert_not_called()
+        self.add.assert_not_called()
+        self.assertIn("20 ngày", result["channel_results"][0]["reason"])
 
     async def test_real_sequential_repair_queue_processes_newest_video_first(self):
         state = {"audio_content_types": ["descriptive"], "entries": {"channel": {
@@ -161,13 +190,14 @@ class RegistryFilterUiTests(fixtures.RegistryStorage, unittest.TestCase):
         for channel, entries in ages.items():
             for video, age in entries.items():
                 state["registry_metadata"][channel][video]["added_at"] = NOW-age*DAY_SECONDS
+                state["registry_metadata"][channel][video]["published_at"] = NOW-age*DAY_SECONDS
                 state["registry_metadata"][channel][video]["date_estimated"] = False
         self.manager.save_state("audio_recovery", state)
 
     def test_filters_select_all_across_pages_and_deactivate_only_visible_matches(self):
         self.set_dates()
         with patch("src.audio_recovery.time.time", return_value=NOW), self.client:
-            self.control("Thời gian từ lúc thêm âm").value = "expired"
+            self.control("Thời gian từ lúc công khai").value = "expired"
             videos = self.tables[1]
             self.assertEqual(len(videos.rows), 2)
             self.click_action("Chọn tất cả kết quả lọc")
@@ -191,8 +221,8 @@ class RegistryFilterUiTests(fixtures.RegistryStorage, unittest.TestCase):
     def test_filtered_delete_keeps_unmatched_rows_and_expired_rows_stay_listed(self):
         self.set_dates()
         with patch("src.audio_recovery.time.time", return_value=NOW), self.client:
-            self.control("Thời gian từ lúc thêm âm").value = "expired"
-            self.assertTrue(all(row["inactive_reason"] == "Đã hết hạn tự động 20 ngày" for row in self.tables[1].rows))
+            self.control("Thời gian từ lúc công khai").value = "expired"
+            self.assertTrue(all(row["inactive_reason"] == "Đã quá 20 ngày kể từ khi công khai" for row in self.tables[1].rows))
             self.click_action("Chọn tất cả kết quả lọc")
             self.click_action("Xóa khỏi danh sách", index=1)
             self.assertEqual(len(recovery.get_audio_recovery_registry_items()[1]), 3)
@@ -203,7 +233,7 @@ class RegistryFilterUiTests(fixtures.RegistryStorage, unittest.TestCase):
     def test_custom_age_filter_and_invalid_range_leave_last_valid_filter(self):
         self.set_dates()
         with patch("src.audio_recovery.time.time", return_value=NOW), self.client:
-            self.control("Thời gian từ lúc thêm âm").value = "custom"
+            self.control("Thời gian từ lúc công khai").value = "custom"
             self.control("Từ (ngày)").value = 20
             self.control("Ít hơn (ngày)").value = 30
             self.assertEqual([row["video_id"] for row in self.tables[1].rows], ["video-other"])
@@ -215,12 +245,13 @@ class RegistryFilterUiTests(fixtures.RegistryStorage, unittest.TestCase):
     def test_select_all_applies_to_more_than_one_page_without_touching_new_videos(self):
         state = {"entries": {"channel-a": {
             f"video-{index}": {"audio_path": f"Song {index}.mp3", "languages": ["en"],
-                "registered_at": NOW - (25 if index < 30 else 2)*DAY_SECONDS}
+                "registered_at": NOW - (25 if index < 30 else 2)*DAY_SECONDS,
+                "published_at": NOW - (25 if index < 30 else 2)*DAY_SECONDS}
             for index in range(45)
         }}}
         self.manager.save_state("audio_recovery", state)
         with patch("src.audio_recovery.time.time", return_value=NOW), self.client:
-            self.control("Thời gian từ lúc thêm âm").value = "expired"
+            self.control("Thời gian từ lúc công khai").value = "expired"
             self.click_action("Chọn tất cả kết quả lọc")
             self.assertEqual(len(self.tables[1].selected), 30)
             self.click_action("Deactive", index=1)
@@ -231,14 +262,14 @@ class RegistryFilterUiTests(fixtures.RegistryStorage, unittest.TestCase):
                                 for index in range(30, 45)))
 
     def test_month_and_calendar_filters_survive_refresh_without_changing_scan_preferences(self):
-        period = self.control("Thời gian từ lúc thêm âm")
+        period = self.control("Thời gian từ lúc công khai")
         month_key = next(key for key in period.options if key.startswith("month:"))
         year, month = map(int, month_key.split(":")[1].split("-"))
         state = recovery.get_audio_recovery_state()
         for channel in state["registry_metadata"].values():
             for entry in channel.values():
-                entry["added_at"] = datetime(year-1, month, 15).timestamp()
-        state["registry_metadata"]["channel-a"]["video-other"]["added_at"] = datetime(year, month, 15).timestamp()
+                entry["published_at"] = datetime(year-1, month, 15).timestamp()
+        state["registry_metadata"]["channel-a"]["video-other"]["published_at"] = datetime(year, month, 15).timestamp()
         self.manager.save_state("audio_recovery", state)
         before = recovery.get_audio_recovery_scan_preferences()
         with self.client:
@@ -246,8 +277,8 @@ class RegistryFilterUiTests(fixtures.RegistryStorage, unittest.TestCase):
             self.refresh()
             self.assertEqual([row["video_id"] for row in self.tables[1].rows], ["video-other"])
             period.value = "custom"
-            self.control("Thêm âm từ ngày").value = f"{year:04d}-{month:02d}-01"
-            self.control("Thêm âm đến ngày").value = f"{year:04d}-{month:02d}-28"
+            self.control("Công khai từ ngày").value = f"{year:04d}-{month:02d}-01"
+            self.control("Công khai đến ngày").value = f"{year:04d}-{month:02d}-28"
             self.refresh()
         self.assertEqual([row["video_id"] for row in self.tables[1].rows], ["video-other"])
         self.assertEqual(recovery.get_audio_recovery_scan_preferences(), before)

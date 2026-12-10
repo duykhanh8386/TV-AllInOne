@@ -18,7 +18,7 @@ from loguru import logger
 
 from src.audio_language import call_audio_update_with_retry
 from src.audio_description_recovery import (
-    DESCRIPTION_RETRY_SECONDS, DESCRIPTION_VERIFY_SECONDS,
+    COMPLETED_REVERIFY_SECONDS, DESCRIPTION_RETRY_SECONDS, DESCRIPTION_VERIFY_SECONDS,
     build_description_recovery_plan, description_entry_complete,
     description_languages, description_work_due, registry_work_due,
     AUDIO_CONTENT_TYPES, audio_entry_complete, audio_work_due, enabled_audio_types,
@@ -31,13 +31,11 @@ from src.module.audio_module import update_audio_module
 from src.module.list_videos_module import list_videos_module
 from src.state_manager import state_manager
 from src.registry_lifecycle import (
-    DAY_SECONDS, registry_added_at, registry_expired,
+    DAY_SECONDS, registry_added_at, registry_expired, registry_published_at,
     registry_title, sync_registry_metadata, newest_registry_video_ids,
 )
-from src.video_scan_dates import (
-    DEFAULT_SCAN_DATE_TYPE, _status_indicates_draft, normalize_scan_date_type,
-    normalize_scan_start_date, scan_date_bounds, validate_scan_start_date, video_matches_scan_dates,
-)
+from src.video_publishing import has_schedule_info
+from src.video_scan_dates import _status_indicates_draft, _timestamp
 from src.utils import multiply_audio, normalize_path
 from src.youtube_caption_api import (
     CaptionAuthenticationError,
@@ -421,10 +419,10 @@ def _is_currently_public_video(video: object) -> bool:
         return False
     if _status_indicates_draft(getattr(video, "video_status", "")):
         return False
-    # Studio omits this object after scheduled publication. A non-empty value
-    # means the video is still waiting for its public release time even if its
-    # target privacy is PUBLIC.
-    if getattr(video, "scheduled_publishing_details", None):
+    # Studio may expose scheduled releases via scheduled_publishing_details,
+    # scheduled_creator_visibility (scheduledPublishings), or visibility.
+    # Any active schedule means the video is still waiting for its release time.
+    if has_schedule_info(video):
         return False
     return True
 
@@ -434,7 +432,7 @@ def _is_currently_scheduled_video(video: object) -> bool:
         return False
     if _status_indicates_draft(getattr(video, "video_status", "")):
         return False
-    return bool(getattr(video, "scheduled_publishing_details", None))
+    return has_schedule_info(video)
 
 
 def _video_matches_recovery_scope(video: object, video_scan_scope: str) -> bool:
@@ -451,8 +449,6 @@ def _get_registered_video_scan_statuses(
     video_ids: Iterable[str],
     *,
     video_scan_scope: str = RECOVERY_VIDEO_SCOPE_PUBLIC,
-    scan_start_date: str = "",
-    scan_date_type: str = DEFAULT_SCAN_DATE_TYPE,
 ) -> tuple[dict[str, bool], set[str]]:
     """Resolve whether registered IDs match the selected video scope.
 
@@ -466,7 +462,6 @@ def _get_registered_video_scan_statuses(
     )
     requested = [video_id for video_id in requested if video_id]
     remaining = set(requested)
-    date_bounds = scan_date_bounds(scan_start_date)
     matches_by_video_id: dict[str, bool] = {}
     seen_page_tokens: set[str] = set()
     page_token: str | None = None
@@ -478,6 +473,7 @@ def _get_registered_video_scan_statuses(
             page_token=page_token,
         )
         titles = {}
+        published_times = {}
         for video in videos:
             video_id = str(getattr(video, "id", "") or "").strip()
             if video_id not in remaining:
@@ -485,13 +481,19 @@ def _get_registered_video_scan_statuses(
             title = getattr(video, "title", "")
             if isinstance(title, str) and title.strip():
                 titles[video_id] = title.strip()
+            if _is_currently_public_video(video):
+                published_ts = _timestamp(getattr(video, "time_published_seconds", None))
+                if published_ts is not None:
+                    published_times[video_id] = published_ts
             matches_by_video_id[video_id] = _video_matches_recovery_scope(
                 video, video_scan_scope
-            ) and video_matches_scan_dates(video, date_bounds, date_type=scan_date_type)
+            )
             remaining.discard(video_id)
 
-        if titles:
-            _cache_registry_titles(channel_id, titles)
+        if titles or published_times:
+            _sync_registry_video_metadata(
+                channel_id, titles=titles, published_times=published_times,
+            )
 
         if not next_page_token or not remaining:
             break
@@ -507,18 +509,56 @@ def _get_registered_video_scan_statuses(
     return matches_by_video_id, remaining
 
 
-def _cache_registry_titles(channel_id: str, titles: dict[str, str]) -> None:
-    """Remember names from the visibility scan without extra network requests."""
+def _sync_registry_video_metadata(
+    channel_id: str,
+    *,
+    titles: dict[str, str] | None = None,
+    published_times: dict[str, float] | None = None,
+    now: float | None = None,
+) -> None:
+    """Persist titles and public timestamps from visibility scans without extra requests."""
+    current_time = float(now if now is not None else time.time())
     with _STATE_LOCK:
         state = _load_state()
-        metadata = (state.get("registry_metadata") or {}).get(channel_id, {})
+        raw_metadata = state.get("registry_metadata")
+        metadata = raw_metadata.get(channel_id, {}) if isinstance(raw_metadata, dict) else {}
+        if not isinstance(metadata, dict):
+            metadata = {}
         changed = False
-        for video_id, title in titles.items():
+        for video_id, title in (titles or {}).items():
             if video_id in metadata and metadata[video_id].get("title") != title:
                 metadata[video_id]["title"] = title
                 changed = True
+        for video_id, published_ts in (published_times or {}).items():
+            if video_id in metadata and _timestamp(metadata[video_id].get("published_at")) is None:
+                valid_published = _timestamp(published_ts)
+                if valid_published is not None:
+                    metadata[video_id]["published_at"] = valid_published
+                    changed = True
+        if sync_registry_metadata(state, current_time):
+            changed = True
         if changed:
             state_manager.save_state(RECOVERY_STATE_NAME, state)
+
+
+def _cache_registry_titles(channel_id: str, titles: dict[str, str]) -> None:
+    """Remember names from the visibility scan without extra network requests."""
+    _sync_registry_video_metadata(channel_id, titles=titles)
+
+
+def _sync_channel_expirations(channel_id: str, now: float) -> set[str]:
+    """Ensure persisted expiry state matches each video's publication window."""
+    with _STATE_LOCK:
+        state = _load_state()
+        if sync_registry_metadata(state, now):
+            state_manager.save_state(RECOVERY_STATE_NAME, state)
+        entries = (state.get("entries") or {}).get(channel_id) or {}
+        if not isinstance(entries, dict):
+            return set()
+        return {
+            video_id for video_id in entries
+            if registry_expired(state, channel_id, video_id, now)
+        }
 
 
 def _default_state() -> dict:
@@ -530,8 +570,6 @@ def _default_state() -> dict:
         "scan_mode": RECOVERY_SCAN_MODE_ALL,
         "video_scan_scope": RECOVERY_VIDEO_SCOPE_PUBLIC,
         "concurrency_mode": DEFAULT_RECOVERY_CONCURRENCY_MODE,
-        "scan_start_date": "",
-        "scan_date_type": DEFAULT_SCAN_DATE_TYPE,
         "selected_channel_ids": [],
         "disabled_channel_ids": [],
         "disabled_video_ids": {},
@@ -552,6 +590,8 @@ def _load_state() -> dict:
     state = _default_state()
     if isinstance(raw, dict):
         state.update(raw)
+    state.pop("scan_start_date", None)
+    state.pop("scan_date_type", None)
     state["audio_content_types"] = list(enabled_audio_types(state))
     if not isinstance(state.get("entries"), dict):
         state["entries"] = {}
@@ -562,11 +602,6 @@ def _load_state() -> dict:
     state["concurrency_mode"] = _normalize_recovery_concurrency_mode(
         state.get("concurrency_mode")
     )
-    try:
-        state["scan_start_date"] = normalize_scan_start_date(state.get("scan_start_date"))
-    except ValueError:
-        state["scan_start_date"] = ""
-    state["scan_date_type"] = normalize_scan_date_type(state.get("scan_date_type"))
     state["selected_channel_ids"] = _normalize_channel_ids(
         state.get("selected_channel_ids")
     )
@@ -643,8 +678,6 @@ def _scan_preferences_from_state(state: dict) -> dict:
         "scan_mode": _normalize_recovery_scan_mode(state.get("scan_mode")),
         "video_scan_scope": _normalize_recovery_video_scope(state.get("video_scan_scope")),
         "concurrency_mode": _normalize_recovery_concurrency_mode(state.get("concurrency_mode")),
-        "scan_start_date": normalize_scan_start_date(state.get("scan_start_date")),
-        "scan_date_type": normalize_scan_date_type(state.get("scan_date_type")),
         "selected_channel_ids": _normalize_channel_ids(
             state.get("selected_channel_ids")
         ),
@@ -701,6 +734,7 @@ def register_audio_recovery(
     repeat_times: int,
     extra_minutes: float,
     registered_at: float | None = None,
+    published_at: float | None = None,
     merge_languages: bool = False,
 ) -> bool:
     """Persist one successfully matched/uploaded video for later recovery."""
@@ -759,6 +793,15 @@ def register_audio_recovery(
             ),
             "attempts": attempts if isinstance(attempts, dict) else {},
         }
+        valid_published = _timestamp(published_at) if published_at is not None else None
+        if valid_published is not None:
+            updated_entry["published_at"] = valid_published
+        elif (
+            same_audio_configuration
+            and isinstance(previous, dict)
+            and _timestamp(previous.get("published_at")) is not None
+        ):
+            updated_entry["published_at"] = _timestamp(previous.get("published_at"))
         # Re-registering audio must not discard a caption track which is still
         # waiting for YouTube to settle into ``serving`` or ``failed``.
         if isinstance(previous, dict) and isinstance(
@@ -1037,6 +1080,7 @@ def get_audio_recovery_registry_items() -> tuple[list[dict], list[dict]]:
             expired = registry_expired(state, channel_id, video_id, now)
             video_enabled = video_id not in excluded and not expired
             added_at = registry_added_at(state, channel_id, video_id)
+            published_at = registry_published_at(state, channel_id, video_id)
             trackers_by_type = {
                 kind: entry.get(track_state_prefix(kind) + "_processing_observations")
                 for kind in audio_types
@@ -1061,7 +1105,8 @@ def get_audio_recovery_registry_items() -> tuple[list[dict], list[dict]]:
                 "video_id": video_id,
                 "title": state["registry_metadata"][channel_id][video_id].get("title") or registry_title(entry),
                 "added_at": added_at,
-                "age_days": max(0, int((now - added_at) / DAY_SECONDS)) if added_at else None,
+                "published_at": published_at,
+                "age_days": max(0, int((now - published_at) / DAY_SECONDS)) if published_at else None,
                 "expired": expired,
                 "date_estimated": bool(state["registry_metadata"][channel_id][video_id].get("date_estimated")),
                 "languages": list(entry.get("languages") or []),
@@ -1100,7 +1145,7 @@ def get_audio_recovery_registry_items() -> tuple[list[dict], list[dict]]:
             "completed_video_count": sum(video["audio_complete"] for video in channel_videos),
             "processing_warning_count": sum(len(video["processing_warnings"]) for video in channel_videos),
         })
-    videos.sort(key=lambda row: row["added_at"] or 0, reverse=True)
+    videos.sort(key=lambda row: row.get("published_at") or row["added_at"] or 0, reverse=True)
     return channels, videos
 
 
@@ -1115,8 +1160,6 @@ def set_audio_recovery_scan_preferences(
     scan_mode: str | None = None,
     selected_channel_ids: Iterable[str] | None = None,
     video_scan_scope: str | None = None,
-    scan_start_date: str | None = None,
-    scan_date_type: str | None = None,
     concurrency_mode: str | None = None,
 ) -> bool:
     """Persist the scan mode without changing registry entries or history.
@@ -1134,10 +1177,6 @@ def set_audio_recovery_scan_preferences(
             state["concurrency_mode"] = _normalize_recovery_concurrency_mode(
                 concurrency_mode
             )
-        if scan_start_date is not None:
-            state["scan_start_date"] = validate_scan_start_date(scan_start_date)
-        if scan_date_type is not None:
-            state["scan_date_type"] = normalize_scan_date_type(scan_date_type)
         if selected_channel_ids is not None:
             state["selected_channel_ids"] = _normalize_channel_ids(
                 selected_channel_ids
@@ -1164,8 +1203,11 @@ def is_audio_recovery_video_enabled(channel_id: str, video_id: str) -> bool:
         )
 
 
-def _enabled_recovery_video_ids(channel_id: str, video_ids: Iterable[str]) -> list[str]:
+def _enabled_recovery_video_ids(
+    channel_id: str, video_ids: Iterable[str], *, now: float | None = None,
+) -> list[str]:
     """Filter a batch with one state read, even for large channel registries."""
+    check_now = float(now if now is not None else time.time())
     with _STATE_LOCK:
         state = _load_state()
         if not state.get("enabled", True) or not _channel_is_in_recovery_scope(state, channel_id):
@@ -1178,7 +1220,7 @@ def _enabled_recovery_video_ids(channel_id: str, video_ids: Iterable[str]) -> li
         return [
             video_id for video_id in video_ids
             if video_id not in excluded and isinstance(entries.get(video_id), dict)
-            and not registry_expired(state, channel_id, video_id, time.time())
+            and not registry_expired(state, channel_id, video_id, check_now)
         ]
 
 
@@ -1910,7 +1952,7 @@ def _record_description_observations(
                                "first_seen_at": first_seen, "last_seen_at": observed_at,
                                "consecutive_scans": int(previous.get("consecutive_scans") or 0) + 1 if same_track else 1}
                     trackers[key] = tracker
-                elif status == "terminal" or key not in completed:
+                elif status == "terminal" or (status == "missing" and observed.get("reverify")) or key not in completed:
                     completed.discard(key)
                     trackers.pop(key, None)
                 if key in completed:
@@ -1923,7 +1965,7 @@ def _record_description_observations(
                 if trackers:
                     entry[prefix + "_next_check_at"] = observed_at + DESCRIPTION_VERIFY_SECONDS
                 else:
-                    entry.pop(prefix + "_next_check_at", None)
+                    entry[prefix + "_next_check_at"] = observed_at + COMPLETED_REVERIFY_SECONDS
                 completed_videos.add(video_id)
             else:
                 entry.pop(prefix + "_completed_at", None)
@@ -2539,7 +2581,7 @@ async def run_audio_recovery_cycle(
         if not entries_by_channel:
             final_message = (
                 "Danh sách kênh tự động quét chưa có kênh phù hợp" if scope_skipped_channel_ids else
-                "Auto Registry: đã đủ audio đã chọn hoặc đang chờ lượt xác nhận tiếp theo"
+                "Auto Registry: đã đủ audio đã chọn hoặc đang chờ lượt kiểm tra định kỳ tiếp theo"
             )
             return {
                 "skipped": "no_selected_channels" if scope_skipped_channel_ids else "complete_or_waiting",
@@ -2636,7 +2678,9 @@ async def run_audio_recovery_cycle(
                         return
                     active_entries = {
                         video_id: video_entries[video_id]
-                        for video_id in _enabled_recovery_video_ids(channel_id, video_entries)
+                        for video_id in _enabled_recovery_video_ids(
+                            channel_id, video_entries, now=cycle_time,
+                        )
                     }
                     eligible_entries = {
                         video_id: entry
@@ -2673,9 +2717,6 @@ async def run_audio_recovery_cycle(
                             channel_id,
                             video_ids,
                             video_scan_scope=scan_preferences["video_scan_scope"],
-                            **({"scan_start_date": scan_preferences["scan_start_date"],
-                                "scan_date_type": scan_preferences["scan_date_type"]}
-                               if scan_preferences["scan_start_date"] else {}),
                         )
                         scanned_channels += 1
                     except Exception as exc:
@@ -2696,31 +2737,38 @@ async def run_audio_recovery_cycle(
                         return
 
                     channel_result["scan_performed"] = True
+                    expired_ids = _sync_channel_expirations(channel_id, cycle_time)
+                    expired_video_ids = [video_id for video_id in video_ids if video_id in expired_ids]
                     matching_video_ids = _enabled_recovery_video_ids(channel_id, [
                         video_id
                         for video_id in video_ids
                         if matches_by_video_id.get(video_id) is True
-                    ])
+                    ], now=cycle_time)
                     outside_video_scope = [
                         video_id
                         for video_id in video_ids
-                        if matches_by_video_id.get(video_id) is False
+                        if matches_by_video_id.get(video_id) is False and video_id not in expired_ids
                     ]
                     deferred_video_scope += len(outside_video_scope)
                     deferred_visibility_unknown += len(unresolved_video_ids)
-                    if outside_video_scope or unresolved_video_ids:
+                    if outside_video_scope or unresolved_video_ids or expired_video_ids:
                         logger.info(
                             "Audio auto-recovery deferred videos: channel={} "
-                            "outside_video_scope={} visibility_unresolved={}",
+                            "outside_video_scope={} expired_20d={} visibility_unresolved={}",
                             channel_id,
                             len(outside_video_scope),
+                            len(expired_video_ids),
                             len(unresolved_video_ids),
                         )
                     if not matching_video_ids:
                         channel_result["reason"] = (
                             "Chưa đọc được trạng thái công khai/lên lịch"
                             if unresolved_video_ids else
-                            "Không có video đăng ký phù hợp loại video/ngày quét đã chọn"
+                            "Các video đăng ký đã quá 20 ngày công khai (đã tự động Deactive)"
+                            if expired_video_ids and not outside_video_scope else
+                            "Không có video phù hợp trong 20 ngày công khai (đã tự động Deactive video cũ)"
+                            if expired_video_ids else
+                            "Không có video đăng ký phù hợp loại video đã chọn"
                         )
                         return
 
@@ -2780,7 +2828,7 @@ async def run_audio_recovery_cycle(
                             scope_skipped_channel_ids.add(channel_id)
                             break
                         chunk = _enabled_recovery_video_ids(
-                            channel_id, video_ids[start : start + batch_size]
+                            channel_id, video_ids[start : start + batch_size], now=cycle_time,
                         )
                         if not chunk:
                             continue
@@ -3296,8 +3344,6 @@ async def run_audio_recovery_cycle(
                     "concurrency_mode": preferences["concurrency_mode"],
                     "scan_mode": preferences["scan_mode"],
                     "video_scan_scope": preferences["video_scan_scope"],
-                    "scan_start_date": preferences["scan_start_date"],
-                    "scan_date_type": preferences["scan_date_type"],
                     "scope_skipped_channel_ids": sorted(scope_skipped_channel_ids),
                 }
                 latest["last_cycle_at"] = float(now if now is not None else time.time())

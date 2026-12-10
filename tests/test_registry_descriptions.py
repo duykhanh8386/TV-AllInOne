@@ -6,7 +6,7 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from src import audio_recovery as recovery
 from src.audio_description_recovery import (
@@ -95,9 +95,10 @@ class RegistryDescriptionTests(RegistryAudioFixture, unittest.IsolatedAsyncioTes
                 self.assertTrue(description_entry_complete(self.saved_entry()))
         self.assertTrue(all(not path.exists() for path in self.temp_paths))
 
-    async def test_confirmed_descriptions_are_completed_and_never_rescanned_after_restart(self):
+    async def test_confirmed_descriptions_wait_before_reverify_then_repair_removed_audio_after_restart(self):
         self.payload = response([audio_track("en"), audio_track("vi")])
-        await recovery.run_audio_recovery_cycle(now=2000)
+        with patch("src.audio_recovery.time.time", return_value=2000):
+            await recovery.run_audio_recovery_cycle(now=2000)
         self.assertTrue(description_entry_complete(self.saved_entry()))
         self.add.assert_not_called()
         state = recovery.get_audio_recovery_state()
@@ -107,12 +108,29 @@ class RegistryDescriptionTests(RegistryAudioFixture, unittest.IsolatedAsyncioTes
         self.manager._conn = None
         self.fetch.reset_mock()
         self.visibility.reset_mock()
-        self.payload = response([audio_track("en", status="DELETED")])
-        result = await recovery.run_audio_recovery_cycle(now=10000)
-        self.assertEqual(result["skipped"], "complete_or_waiting")
+        with (
+            patch("src.audio_recovery.time.time", return_value=2100),
+            patch.object(recovery, "_monitor_failed_caption_tracks", new=AsyncMock(return_value={})) as captions,
+        ):
+            waiting = await recovery.run_audio_recovery_cycle(now=2100)
+        self.assertEqual(waiting["skipped"], "complete_or_waiting")
         self.fetch.assert_not_called()
         self.visibility.assert_not_called()
         self.metadata.assert_not_called()
+        captions.assert_not_awaited()
+
+        self.payload = response([audio_track("en", status="DELETED"), audio_track("vi")])
+        self.delete_ids.side_effect = None
+        self.delete_ids.return_value = 200
+        with (
+            patch("src.audio_recovery.time.time", return_value=10000),
+            patch.object(recovery, "_monitor_failed_caption_tracks", new=AsyncMock(return_value={})),
+        ):
+            rechecked = await recovery.run_audio_recovery_cycle(now=10000)
+        self.assertEqual(rechecked["repaired"], 1)
+        self.delete_ids.assert_called_once_with("video", "channel", ["video-en-descriptive"])
+        self.add.assert_called_once()
+        self.assertEqual(self.add.call_args.kwargs["language"], "en")
 
     async def test_only_missing_language_is_submitted_then_verified_before_completion(self):
         self.payload = response([audio_track("en"), audio_track("vi", "dubbed", "DELETED")])

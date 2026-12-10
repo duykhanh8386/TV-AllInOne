@@ -132,21 +132,20 @@ class VideoScanDateTests(unittest.TestCase):
         self.assertEqual(restored.time_created_seconds, str(uploaded(20)))
         self.assertEqual(restored.time_published_seconds, str(uploaded(25)))
 
-    def test_auto_registry_applies_upload_dates_in_every_supported_video_scope(self):
+    def test_auto_registry_matches_every_supported_video_scope_without_date_filtering(self):
         rows = [video("old", 19, privacy="VIDEO_PRIVACY_PUBLIC"),
                 video("public", 20, privacy="VIDEO_PRIVACY_PUBLIC"),
                 video("scheduled", 21, privacy="VIDEO_PRIVACY_PRIVATE", scheduled_publishing_details={"time": "later"}),
                 video("unknown", privacy="VIDEO_PRIVACY_PUBLIC")]
-        for scope, selected in ((RECOVERY_VIDEO_SCOPE_PUBLIC, {"public"}),
+        for scope, selected in ((RECOVERY_VIDEO_SCOPE_PUBLIC, {"old", "public", "unknown"}),
                                 (RECOVERY_VIDEO_SCOPE_SCHEDULED, {"scheduled"}),
-                                (RECOVERY_VIDEO_SCOPE_BOTH, {"public", "scheduled"})):
+                                (RECOVERY_VIDEO_SCOPE_BOTH, {"old", "public", "scheduled", "unknown"})):
             with (
-                self.subTest(scope=scope), patch("src.video_scan_dates.scan_today", return_value=TODAY),
+                self.subTest(scope=scope),
                 patch("src.audio_recovery.list_videos_module.list_all_videos", return_value=(rows, None)),
             ):
                 statuses, unknown = _get_registered_video_scan_statuses(
                     "channel", [row.id for row in rows], video_scan_scope=scope,
-                    scan_start_date="2026-10-20", scan_date_type="uploaded",
                 )
                 self.assertEqual({key for key, matches in statuses.items() if matches}, selected)
                 self.assertEqual(unknown, set())

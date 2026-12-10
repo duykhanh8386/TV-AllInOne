@@ -889,6 +889,47 @@ class AudioRecoveryVisibilityTests(unittest.TestCase):
         self.assertEqual(unresolved, {"missing-video"})
         self.assertEqual(list_videos.call_count, 2)
 
+    def test_video_scope_recognizes_scheduled_creator_visibility_and_visibility_payloads(self):
+        videos = [
+            SimpleNamespace(id="public", privacy="VIDEO_PRIVACY_PUBLIC"),
+            SimpleNamespace(
+                id="scheduled-modern",
+                privacy="VIDEO_PRIVACY_PRIVATE",
+                scheduled_creator_visibility={"scheduledPublishings": [{"publishTimeSeconds": "1900000000", "status": "SCHEDULED"}]},
+            ),
+            SimpleNamespace(
+                id="scheduled-vis",
+                privacy="VIDEO_PRIVACY_PRIVATE",
+                visibility={"scheduledCreatorVisibility": {"scheduledPublishings": [{"publishTimeSeconds": "1900000000", "status": "SCHEDULED"}]}},
+            ),
+            SimpleNamespace(
+                id="completed-schedule",
+                privacy="VIDEO_PRIVACY_PUBLIC",
+                scheduled_creator_visibility={"scheduledPublishings": [{"publishTimeSeconds": "1700000000", "status": "COMPLETED"}]},
+            ),
+            SimpleNamespace(
+                id="draft-public",
+                privacy="VIDEO_PRIVACY_PUBLIC",
+                draft_status="DRAFT_STATUS_PUBLIC",
+                scheduled_creator_visibility={"scheduledPublishings": [{"publishTimeSeconds": "1900000000", "status": "SCHEDULED"}]},
+            ),
+        ]
+        requested = [video.id for video in videos]
+        for scope, expected in (
+            (RECOVERY_VIDEO_SCOPE_PUBLIC, {"public", "completed-schedule"}),
+            (RECOVERY_VIDEO_SCOPE_SCHEDULED, {"scheduled-modern", "scheduled-vis"}),
+            (RECOVERY_VIDEO_SCOPE_BOTH, {"public", "completed-schedule", "scheduled-modern", "scheduled-vis"}),
+        ):
+            with self.subTest(scope=scope), patch(
+                "src.audio_recovery.list_videos_module.list_all_videos",
+                return_value=(videos, None),
+            ):
+                matches, unresolved = _get_registered_video_scan_statuses(
+                    "channel", requested, video_scan_scope=scope,
+                )
+            self.assertEqual({vid for vid, ok in matches.items() if ok}, expected)
+            self.assertEqual(unresolved, set())
+
 
 class AudioRecoveryCycleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

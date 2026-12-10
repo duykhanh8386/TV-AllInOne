@@ -13,21 +13,22 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
+import requests
 from loguru import logger
 
 from src.audio_language import (
     audio_error_message,
-    call_audio_update_with_retry,
     parse_language_codes,
     summarize_audio_errors,
 )
-from src.audio_recovery import register_audio_recovery
+from src.audio_recovery import get_audio_mutation_guard, register_audio_recovery
 from src.module.audio_module import update_audio_module
 from src.module.delete_video_module import delete_video_module
 from src.module.list_videos_module import list_videos_module
 from src.module.upload_video_module import (
     VideoProcessingResult,
     VideoProcessingState,
+    _sanitize_title,
     upload_video_module,
 )
 from src.muse_cookie_engine import (
@@ -53,6 +54,7 @@ from src.task_runtime import (
     create_run_context,
     current_run_context,
     run_owned_process,
+    wait_interruptibly,
 )
 from src.utils import (
     AUDIO_EXTENSIONS,
@@ -238,6 +240,7 @@ def _build_item_record(
         "frontend_upload_id": str(prev.get("frontend_upload_id") or ""),
         "scotty_resource_id": str(prev.get("scotty_resource_id") or ""),
         "video_id": str(prev.get("video_id") or ""),
+        "uploaded_title": str(prev.get("uploaded_title") or ""),
         "audio_language_results": dict(prev.get("audio_language_results") or {}),
         "audio_description_language": str(prev.get("audio_description_language") or ""),
         "audio_description_results": dict(prev.get("audio_description_results") or {}),
@@ -249,6 +252,53 @@ def _build_item_record(
         "status": status,
         "detail": str(prev.get("detail") or "Chờ xử lý"),
     }
+
+
+def _acquire_audio_mutation_guard_sync(channel_id: str, video_id: str):
+    """Acquire per-video mutation lock while remaining responsive to Stop."""
+    guard = get_audio_mutation_guard(channel_id, video_id)
+    while not guard.acquire(blocking=False):
+        check_stopped()
+        wait_interruptibly(0.25)
+    return guard
+
+
+def _call_audio_update_sync(
+    operation: Callable[[], int],
+    *,
+    max_retries: int = 3,
+    base_delay: float = 2.0,
+    on_retry: Callable[[int, float, BaseException], None] | None = None,
+) -> int:
+    """Synchronous equivalent of call_audio_update_with_retry using interruptible waits."""
+    for attempt in range(max_retries + 1):
+        check_stopped()
+        try:
+            status = operation()
+            if status in (200, 409):
+                return status
+            error = RuntimeError(f"YouTube returned HTTP {status}")
+            error.retryable = status == 429 or status >= 500  # type: ignore[attr-defined]
+            raise error
+        except TaskStopped:
+            raise
+        except Exception as exc:
+            retryable = bool(getattr(exc, "retryable", False)) or isinstance(
+                exc,
+                (
+                    requests.exceptions.Timeout,
+                    requests.exceptions.ConnectionError,
+                    requests.exceptions.SSLError,
+                    requests.exceptions.ChunkedEncodingError,
+                ),
+            )
+            if not retryable or attempt >= max_retries:
+                raise
+            delay = base_delay * (2**attempt)
+            if on_retry is not None:
+                on_retry(attempt + 1, delay, exc)
+            wait_interruptibly(delay)
+    raise RuntimeError("Audio update retry loop ended unexpectedly")
 
 
 def _default_add_audio_description(
@@ -289,6 +339,10 @@ def _default_add_audio_description(
 
     with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
         matched_path = tf.name
+    run_context = current_run_context()
+    if run_context is not None:
+        run_context.register_cleanup_path(matched_path)
+    guard = None
     try:
         multiply_audio_fn(
             input_file=normalize_path(audio_path),
@@ -297,43 +351,44 @@ def _default_add_audio_description(
             extra_minutes=0,
             video_duration_seconds=info.duration_ms / 1000.0,
         )
+        guard = _acquire_audio_mutation_guard_sync(channel_id, video_id)
         errors = []
         for lang in pending:
             check_stopped()
             on_log(f"Âm thanh mô tả — đang tải {lang}…")
-            attempt = 0
-            while True:
-                attempt += 1
-                try:
-                    status_code = audio_mod.add(
+            try:
+                status_code = _call_audio_update_sync(
+                    lambda lang=lang: audio_mod.add(
                         id_video=video_id,
                         channel_id=channel_id,
                         file_name=audio_path,
                         language=lang,
                         upload_path=matched_path,
                         audio_content_type="descriptive",
-                    )
-                    results[lang] = {
-                        "status": "successful" if status_code == 200 else "already_added",
-                        "error": "",
-                    }
-                    persist()
-                    break
-                except TaskStopped:
-                    raise
-                except Exception as exc:
-                    if attempt < 3:
-                        time.sleep(min(2.0 * attempt, 5.0))
-                        continue
-                    msg = audio_error_message(exc)
-                    results[lang] = {"status": "unsuccessful", "error": msg}
-                    errors.append(f"{lang}: {msg}")
-                    persist()
-                    break
+                    ),
+                    on_retry=lambda attempt, delay, _exc, lang=lang: on_log(
+                        f"Âm thanh mô tả {lang}: thử lại sau {delay:g}s ({attempt}/3)"
+                    ),
+                )
+            except TaskStopped:
+                raise
+            except Exception as exc:
+                msg = audio_error_message(exc)
+                results[lang] = {"status": "unsuccessful", "error": msg}
+                errors.append(f"{lang}: {msg}")
+                persist()
+                continue
+            results[lang] = {
+                "status": "successful" if status_code == 200 else "already_added",
+                "error": "",
+            }
+            persist()
         if errors:
             raise RuntimeError(f"Âm thanh mô tả thất bại: {summarize_audio_errors(errors)}")
         return language
     finally:
+        if guard is not None:
+            guard.release()
         try:
             Path(matched_path).unlink(missing_ok=True)
         except OSError:
@@ -366,7 +421,7 @@ class AllInOnePipelineController:
         multiply_audio_fn=None,
         description_audio_fn=None,
         processing_poll_interval: float = 15.0,
-        processing_timeout: float = 1200.0,
+        processing_timeout: float = 3600.0,
         copyright_poll_interval: float = 5.0,
         copyright_timeout: float = 1800.0,
     ) -> None:
@@ -787,7 +842,7 @@ class AllInOnePipelineController:
             else:
                 raise RuntimeError(res.message or f"Video lỗi xử lý trên YouTube ({res.state.value})")
             self._push_log(f"{stem}: đang chờ YouTube xử lý ({int(time.monotonic() - started)}s)…")
-            time.sleep(self.processing_poll_interval)
+            wait_interruptibly(self.processing_poll_interval)
 
     def _wait_delete_back_copyright(self, channel_id: str, video_id: str, stem: str) -> None:
         started = time.monotonic()
@@ -800,7 +855,7 @@ class AllInOnePipelineController:
             if str(st or "").strip() in COPYRIGHT_DELETE_READY_STATUSES:
                 return
             self._push_log(f"{stem}: chờ YouTube check bản quyền trước khi xóa ({st or 'chờ'})…")
-            time.sleep(self.copyright_poll_interval)
+            wait_interruptibly(self.copyright_poll_interval)
 
     def _run_add_audio_track(
         self,
@@ -818,6 +873,10 @@ class AllInOnePipelineController:
 
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
             matched_path = tf.name
+        run_context = current_run_context()
+        if run_context is not None:
+            run_context.register_cleanup_path(matched_path)
+        guard = None
         try:
             if video_dur:
                 self.multiply_audio_fn(
@@ -831,6 +890,7 @@ class AllInOnePipelineController:
             else:
                 upload_audio_path = normalize_path(audio_path)
 
+            guard = _acquire_audio_mutation_guard_sync(channel_id, video_id)
             errors = []
             for lang in languages:
                 check_stopped()
@@ -838,35 +898,33 @@ class AllInOnePipelineController:
                 if prev.get("status") in ("successful", "already_added"):
                     continue
                 self._push_log(f"{item['stem']}: đang Add audio ({lang})…")
-                attempt = 0
-                while True:
-                    attempt += 1
-                    try:
-                        status_code = self.audio_module.add(
+                try:
+                    status_code = _call_audio_update_sync(
+                        lambda lang=lang: self.audio_module.add(
                             id_video=video_id,
                             channel_id=channel_id,
                             file_name=audio_path,
                             language=lang,
                             data=None,
                             upload_path=upload_audio_path,
-                        )
-                        results[lang] = {
-                            "status": "successful" if status_code == 200 else "already_added",
-                            "error": "",
-                        }
-                        self._checkpoint_item(item, audio_language_results=results)
-                        break
-                    except TaskStopped:
-                        raise
-                    except Exception as exc:
-                        if attempt < 3:
-                            time.sleep(min(2.0 * attempt, 5.0))
-                            continue
-                        msg = audio_error_message(exc)
-                        results[lang] = {"status": "unsuccessful", "error": msg}
-                        errors.append(f"{lang}: {msg}")
-                        self._checkpoint_item(item, audio_language_results=results)
-                        break
+                        ),
+                        on_retry=lambda attempt, delay, _exc, lang=lang: self._push_log(
+                            f"{item['stem']}: Add audio {lang} thử lại sau {delay:g}s ({attempt}/3)"
+                        ),
+                    )
+                except TaskStopped:
+                    raise
+                except Exception as exc:
+                    msg = audio_error_message(exc)
+                    results[lang] = {"status": "unsuccessful", "error": msg}
+                    errors.append(f"{lang}: {msg}")
+                    self._checkpoint_item(item, audio_language_results=results)
+                    continue
+                results[lang] = {
+                    "status": "successful" if status_code == 200 else "already_added",
+                    "error": "",
+                }
+                self._checkpoint_item(item, audio_language_results=results)
 
             completed = [
                 lang
@@ -882,6 +940,7 @@ class AllInOnePipelineController:
                         languages=completed,
                         repeat_times=1,
                         extra_minutes=0,
+                        merge_languages=True,
                     )
                 except Exception:
                     pass
@@ -891,6 +950,8 @@ class AllInOnePipelineController:
             else:
                 self._checkpoint_item(item, steps={"add_audio": "successful"})
         finally:
+            if guard is not None:
+                guard.release()
             try:
                 Path(matched_path).unlink(missing_ok=True)
             except OSError:
@@ -924,28 +985,47 @@ class AllInOnePipelineController:
         if item["steps"].get("merge") != "successful" or not item.get("output_path") or not Path(item["output_path"]).is_file():
             self._checkpoint_item(item, status="processing", steps={"merge": "processing"}, detail="Đang render video loop (Shift+D Cross Dissolve, không fade đen)…")
             video_out = out_dir / f"{stem}_final.mp4"
-            if flow_mode == "add_audio_flow":
-                audio_out = out_dir / f"{stem}_intermittent.m4a"
-                dur = float(self.intermittent_audio_fn(music_file=item["mp3_path"], audio_out=str(audio_out), play_sec=3.0, mute_sec=7.0))
-                mux_audio = str(audio_out)
-            else:
-                dur = float(self.duration_probe(item["mp3_path"]))
-                mux_audio = item["mp3_path"]
+            temp_intermittent_audio: Path | None = None
+            try:
+                if flow_mode == "add_audio_flow":
+                    with tempfile.NamedTemporaryFile(suffix=".m4a", delete=False) as tf:
+                        temp_intermittent_audio = Path(tf.name)
+                    run_context = current_run_context()
+                    if run_context is not None:
+                        run_context.register_cleanup_path(temp_intermittent_audio)
+                    dur = float(
+                        self.intermittent_audio_fn(
+                            music_file=item["mp3_path"],
+                            audio_out=str(temp_intermittent_audio),
+                            play_sec=3.0,
+                            mute_sec=7.0,
+                        )
+                    )
+                    mux_audio = str(temp_intermittent_audio)
+                else:
+                    dur = float(self.duration_probe(item["mp3_path"]))
+                    mux_audio = item["mp3_path"]
 
-            mux_kwargs: dict[str, Any] = {
-                "video_file": str(video_src),
-                "audio_file": mux_audio,
-                "video_out": str(video_out),
-                "duration": dur,
-                "overlay_png": overlay_png or None,
-                "loop_transition": loop_transition,
-            }
-            if channel_name:
-                mux_kwargs["channel_name"] = channel_name
-            self.mux_fn(**mux_kwargs)
+                mux_kwargs: dict[str, Any] = {
+                    "video_file": str(video_src),
+                    "audio_file": mux_audio,
+                    "video_out": str(video_out),
+                    "duration": dur,
+                    "overlay_png": overlay_png or None,
+                    "loop_transition": loop_transition,
+                }
+                if channel_name:
+                    mux_kwargs["channel_name"] = channel_name
+                self.mux_fn(**mux_kwargs)
+            finally:
+                if temp_intermittent_audio is not None:
+                    try:
+                        temp_intermittent_audio.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             self._checkpoint_item(
                 item,
-                audio_path=mux_audio,
+                audio_path=item["mp3_path"],
                 output_path=str(video_out),
                 steps={"merge": "successful"},
             )
@@ -971,7 +1051,12 @@ class AllInOnePipelineController:
                 frontend_upload_id=item["frontend_upload_id"],
                 title=stem,
             )
-            self._checkpoint_item(item, video_id=video_id, steps={"upload": "successful"})
+            self._checkpoint_item(
+                item,
+                video_id=video_id,
+                uploaded_title=_sanitize_title(stem),
+                steps={"upload": "successful"},
+            )
 
         video_id = item["video_id"]
 
@@ -1013,7 +1098,7 @@ class AllInOnePipelineController:
             self._checkpoint_item(item, steps={"wait": "successful"})
 
         languages = parse_language_codes(settings.get("audio_languages") or "en") or ["en"]
-        if item["steps"].get("add_audio") not in {"successful", "unsuccessful"}:
+        if item["steps"].get("add_audio") != "successful":
             self._checkpoint_item(item, steps={"add_audio": "processing"}, detail="Đang Add audio vào video…")
             try:
                 self._run_add_audio_track(item, channel_id=channel_id, languages=languages)
@@ -1023,7 +1108,7 @@ class AllInOnePipelineController:
                 self._checkpoint_item(item, steps={"add_audio": "unsuccessful"})
                 self._push_log(f"{stem}: Add audio lỗi ({exc}); vẫn tiếp tục Âm thanh mô tả.", "error")
 
-        if item["steps"].get("add_description") not in {"successful", "unsuccessful"}:
+        if item["steps"].get("add_description") != "successful":
             self._checkpoint_item(item, steps={"add_description": "processing"}, detail="Đang thêm Âm thanh mô tả…")
             try:
                 desc_lang = self.description_audio_fn(
@@ -1043,6 +1128,19 @@ class AllInOnePipelineController:
                     audio_description_language=desc_lang or item.get("audio_description_language", ""),
                     steps={"add_description": "successful", "delete_back": "skipped"},
                 )
+                if not _has_successful_track(item.get("audio_language_results")):
+                    try:
+                        register_audio_recovery(
+                            channel_id=channel_id,
+                            video_id=video_id,
+                            audio_path=item["mp3_path"],
+                            languages=languages,
+                            repeat_times=1,
+                            extra_minutes=0,
+                            merge_languages=True,
+                        )
+                    except Exception:
+                        pass
             except TaskStopped:
                 raise
             except Exception as exc:
@@ -1157,7 +1255,7 @@ class AllInOnePipelineController:
             str(thumb_path),
             ref,
             publish_at,
-            expected_title=item["stem"],
+            expected_title=str(item.get("uploaded_title") or _sanitize_title(item["stem"])),
             expected_description="",
             on_progress=lambda step, msg: self._push_log(f"Auto SEO ({item['stem']} / {step}): {msg}"),
         )
@@ -1186,8 +1284,9 @@ class AllInOnePipelineController:
                 self.occupied.pop(settings.get("channel_id", ""), None)
                 selected = [it for it in self.items if it.get("selected")]
 
-                needs_ref = action in {"full", "find_seo"} or any(
-                    not (it.get("reference") or {}).get("video_id") for it in selected
+                needs_ref = action in {"full", "find_seo"} and any(
+                    not (it["steps"].get("find_seo") == "successful" and (it.get("reference") or {}).get("video_id"))
+                    for it in selected
                 )
                 needs_img = action in {"full", "redraw_thumb"}
                 needs_muse = action in {"full", "muse_video"}

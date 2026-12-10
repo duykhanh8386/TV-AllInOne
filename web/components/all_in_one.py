@@ -15,6 +15,7 @@ from src.all_in_one_pipeline import (
 from src.muse_cookie_engine import (
     MuseCookieAccountStore,
     check_single_cookie_account,
+    classify_muse_check_status,
 )
 from src.phoma_image_generator import IMAGE_MODELS, PhomaImageGenerator, parse_access_token
 from src.utils import get_channels_info
@@ -88,6 +89,29 @@ def create_all_in_one_page() -> None:
         invoke(lambda: controller.scan_mp3_folder(str(fields["mp3_folder"].value or "")))
 
     # --- ChatGPT session & account actions ---
+    def set_gpt_status(text: str, tone: str = "brand") -> None:
+        gpt_image_session["status"] = text
+        lbl = controls.get("gpt_status_label")
+        if lbl is not None and not getattr(lbl, "is_deleted", False):
+            lbl.set_text(text)
+            lbl.classes(remove="text-brand text-ok text-bad text-muted")
+            lbl.classes(add=f"text-{tone}")
+
+    def set_gpt_busy(busy: bool) -> None:
+        syncing["gpt_busy"] = busy
+        for key in (
+            "gpt_check_btn",
+            "gpt_add_btn",
+            "gpt_replace_btn",
+            "gpt_refresh_btn",
+            "gpt_remove_btn",
+            "gpt_account",
+            "gpt_session",
+        ):
+            ctrl = controls.get(key)
+            if ctrl is not None and not getattr(ctrl, "is_deleted", False):
+                ctrl.set_enabled(not busy)
+
     async def refresh_gpt_accounts() -> None:
         try:
             accounts = await asyncio.to_thread(gpt_service.call, "accounts")
@@ -103,48 +127,143 @@ def create_all_in_one_page() -> None:
         finally:
             syncing["active"] = False
 
-    async def prepare_gpt_session() -> None:
+    async def check_gpt_account() -> None:
         if syncing["gpt_busy"]:
             return
-        syncing["gpt_busy"] = True
+        set_gpt_busy(True)
+        set_gpt_status("Đang kiểm tra tài khoản GPT bằng backend phoma…", "muted")
         try:
-            raw_token = str(controls["gpt_session"].value or "").strip()
-            if raw_token:
-                parse_access_token(raw_token)
             if gpt_image_session["adapter"] is None:
-                gpt_image_session["adapter"] = PhomaImageGenerator(raw_token)
-            elif raw_token:
-                gpt_image_session["adapter"].update_session(raw_token)
-
-            def _run_ready():
-                gpt_image_session["adapter"].ensure_ready(
-                    wait_for_user=True,
-                    allow_image_result=True,
+                gpt_image_session["adapter"] = PhomaImageGenerator("")
+            await asyncio.to_thread(
+                lambda: gpt_image_session["adapter"].ensure_ready(
+                    wait_for_user=False,
                     on_status=lambda msg: gpt_image_session.__setitem__("status", msg),
                 )
-
-            await asyncio.to_thread(_run_ready)
-            controls["gpt_session"].set_value("")
-            gpt_image_session["status"] = "Phiên ChatGPT đã đăng nhập và sẵn sàng."
-            ui.notify("Phiên ChatGPT đã sẵn sàng.", type="positive")
+            )
             await refresh_gpt_accounts()
+            set_gpt_status("Phiên ChatGPT đã đăng nhập và sẵn sàng.", "ok")
+            ui.notify("Phiên ChatGPT đã đăng nhập và sẵn sàng.", type="positive")
         except Exception as exc:
-            gpt_image_session["status"] = str(exc)
+            await refresh_gpt_accounts()
+            set_gpt_status(str(exc), "bad")
             ui.notify(str(exc), type="warning")
         finally:
-            syncing["gpt_busy"] = False
-            controls["gpt_status_label"].set_text(gpt_image_session["status"])
+            set_gpt_busy(False)
+
+    async def add_gpt_account() -> None:
+        if syncing["gpt_busy"]:
+            return
+        raw_token = str(controls["gpt_session"].value or "").strip()
+        if not raw_token:
+            ui.notify("Hãy nhập Session JSON hoặc access token ChatGPT.", type="warning")
+            return
+        try:
+            parse_access_token(raw_token)
+        except ValueError as exc:
+            set_gpt_status(str(exc), "bad")
+            ui.notify(str(exc), type="negative")
+            return
+        set_gpt_busy(True)
+        set_gpt_status("Đang thêm và kiểm tra tài khoản GPT…", "muted")
+        try:
+            if gpt_image_session["adapter"] is None:
+                gpt_image_session["adapter"] = PhomaImageGenerator(raw_token)
+            else:
+                gpt_image_session["adapter"].update_session(raw_token)
+            await asyncio.to_thread(
+                lambda: gpt_image_session["adapter"].ensure_ready(
+                    wait_for_user=False,
+                    on_status=lambda msg: gpt_image_session.__setitem__("status", msg),
+                )
+            )
+            controls["gpt_session"].set_value("")
+            await refresh_gpt_accounts()
+            set_gpt_status("Đã thêm và xác nhận tài khoản GPT sẵn sàng.", "ok")
+            ui.notify("Đã thêm tài khoản GPT sẵn sàng.", type="positive")
+        except Exception as exc:
+            await refresh_gpt_accounts()
+            set_gpt_status(str(exc), "bad")
+            ui.notify(str(exc), type="warning")
+        finally:
+            set_gpt_busy(False)
+
+    async def replace_gpt_session() -> None:
+        if syncing["gpt_busy"]:
+            return
+        account_id = controls["gpt_account"].value
+        raw_token = str(controls["gpt_session"].value or "").strip()
+        if not account_id or not raw_token:
+            ui.notify("Chọn tài khoản GPT và nhập session mới.", type="warning")
+            return
+        try:
+            parse_access_token(raw_token)
+        except ValueError as exc:
+            set_gpt_status(str(exc), "bad")
+            ui.notify(str(exc), type="negative")
+            return
+        set_gpt_busy(True)
+        set_gpt_status("Đang thay session và kiểm tra tài khoản GPT…", "muted")
+        try:
+            def _replace_and_check():
+                gpt_service.call("replace", id=account_id, session=raw_token)
+                gpt_service.call("check", id=account_id)
+
+            await asyncio.to_thread(_replace_and_check)
+            controls["gpt_session"].set_value("")
+            if gpt_image_session["adapter"] is not None:
+                gpt_image_session["adapter"].close()
+                gpt_image_session["adapter"] = None
+            await refresh_gpt_accounts()
+            set_gpt_status("Đã thay session và xác nhận tài khoản GPT sẵn sàng.", "ok")
+            ui.notify("Đã cập nhật và kiểm tra session GPT.", type="positive")
+        except Exception as exc:
+            await refresh_gpt_accounts()
+            set_gpt_status(str(exc), "bad")
+            ui.notify(str(exc), type="warning")
+        finally:
+            set_gpt_busy(False)
+
+    def remove_gpt_account() -> None:
+        account_id = controls["gpt_account"].value
+        if not account_id:
+            ui.notify("Chọn tài khoản GPT cần xóa.", type="warning")
+            return
+        with ui.dialog() as dlg, ui.card().classes("gap-3"):
+            ui.label("Xóa tài khoản GPT và session đã lưu trên máy?")
+
+            async def _confirm_remove() -> None:
+                dlg.close()
+                if syncing["gpt_busy"]:
+                    return
+                set_gpt_busy(True)
+                try:
+                    await asyncio.to_thread(gpt_service.call, "remove", id=account_id)
+                    if gpt_image_session["adapter"] is not None:
+                        gpt_image_session["adapter"].close()
+                        gpt_image_session["adapter"] = None
+                    await refresh_gpt_accounts()
+                    set_gpt_status("Đã xóa tài khoản GPT.", "muted")
+                    ui.notify("Đã xóa tài khoản GPT.", type="info")
+                except Exception as exc:
+                    ui.notify(str(exc), type="negative")
+                finally:
+                    set_gpt_busy(False)
+
+            with ui.row().classes("justify-end gap-2 w-full"):
+                ui.button("Hủy", on_click=dlg.close).props("flat")
+                ui.button("Xóa tài khoản", color="negative", on_click=_confirm_remove)
+        dlg.open()
 
     async def select_gpt_account(event) -> None:
-        if syncing["active"] or not event.value:
+        if syncing["active"] or syncing["gpt_busy"] or not event.value:
             return
         try:
             await asyncio.to_thread(gpt_service.call, "select", id=event.value)
             if gpt_image_session["adapter"] is not None:
                 gpt_image_session["adapter"].close()
                 gpt_image_session["adapter"] = None
-            gpt_image_session["status"] = "Đã đổi tài khoản GPT; bấm Kiểm tra phiên nếu cần."
-            controls["gpt_status_label"].set_text(gpt_image_session["status"])
+            set_gpt_status("Đã đổi tài khoản GPT; bấm Kiểm tra tài khoản nếu cần.", "brand")
         except Exception as exc:
             ui.notify(str(exc), type="negative")
 
@@ -257,12 +376,13 @@ def create_all_in_one_page() -> None:
         syncing["muse_busy"] = True
         try:
             ui.notify(f"Đang kiểm tra {acc.name}…", type="info")
+            headless_mode = bool(controller.snapshot()["settings"].get("muse_headless", True))
             ok, detected_email, msg = await asyncio.to_thread(
                 check_single_cookie_account,
                 acc,
-                headless=bool(settings.get("muse_headless", True)),
+                headless=headless_mode,
             )
-            new_status = "active" if ok else ("quota" if "hết lượt" in msg.lower() else "expired")
+            new_status = classify_muse_check_status(ok, msg)
             muse_store.update_status(
                 account_id,
                 new_status,
@@ -283,13 +403,14 @@ def create_all_in_one_page() -> None:
             return
         syncing["muse_busy"] = True
         try:
+            headless_mode = bool(controller.snapshot()["settings"].get("muse_headless", True))
             for acc in accounts:
                 ok, detected_email, msg = await asyncio.to_thread(
                     check_single_cookie_account,
                     acc,
-                    headless=bool(settings.get("muse_headless", True)),
+                    headless=headless_mode,
                 )
-                new_status = "active" if ok else ("quota" if "hết lượt" in msg.lower() else "expired")
+                new_status = classify_muse_check_status(ok, msg)
                 muse_store.update_status(
                     acc.account_id,
                     new_status,
@@ -546,39 +667,74 @@ def create_all_in_one_page() -> None:
         # 4. ChatGPT & Muse AI song song trên 2 thẻ
         with ui.grid(columns=2).classes("w-full gap-4"):
             with app_card():
-                with section_header("ChatGPT vẽ lại Thumbnail", "Tự vẽ ảnh 16:9 mới từ thumbnail video SEO tham chiếu."):
-                    ui.button("Kiểm tra / Mở ChatGPT", icon="login", on_click=prepare_gpt_session).classes("app-button-secondary")
+                with section_header("ChatGPT vẽ thumbnail", "Tạo ảnh bằng backend phoma ngay trong quy trình All-in-One."):
+                    controls["gpt_check_btn"] = ui.button(
+                        "Kiểm tra tài khoản",
+                        icon="verified_user",
+                        on_click=check_gpt_account,
+                    ).props("outline dense")
 
-                controls["gpt_status_label"] = ui.label(gpt_image_session["status"]).classes("text-label-m text-muted mb-2")
-                controls["gpt_account"] = ui.select(
-                    {},
-                    label="Tài khoản ChatGPT đã lưu",
-                    on_change=select_gpt_account,
-                ).props("outlined dense").classes("w-full mb-2")
-                controls["gpt_session"] = ui.input(
-                    "Hoặc dán Access Token / Cookie ChatGPT (nếu cần đổi)",
-                ).props("outlined dense type=password").classes("w-full mb-2")
+                with ui.row().classes("w-full items-center gap-2 mb-2"):
+                    controls["gpt_account"] = ui.select(
+                        {},
+                        label="Tài khoản GPT",
+                        on_change=select_gpt_account,
+                    ).props("outlined dense").classes("flex-1")
+                    controls["gpt_refresh_btn"] = ui.button(
+                        "Làm mới",
+                        on_click=refresh_gpt_accounts,
+                    ).props("flat dense")
+                    controls["gpt_remove_btn"] = ui.button(
+                        "Xóa",
+                        icon="delete_outline",
+                        on_click=remove_gpt_account,
+                    ).props("flat dense color=negative")
+
+                with ui.row().classes("w-full items-center gap-2 mb-2 flex-wrap"):
+                    controls["gpt_session"] = ui.input(
+                        "Session JSON hoặc access token ChatGPT (không phải cookie)",
+                        password=True,
+                        password_toggle_button=True,
+                    ).props("outlined dense autocomplete=off").classes("flex-1 min-w-0")
+                    controls["gpt_session"].on("keydown.enter", add_gpt_account)
+                    controls["gpt_add_btn"] = ui.button(
+                        "Thêm tài khoản",
+                        icon="key",
+                        on_click=add_gpt_account,
+                    ).props("outline")
+                    controls["gpt_replace_btn"] = ui.button(
+                        "Thay session",
+                        on_click=replace_gpt_session,
+                    ).props("outline")
+
+                ui.label("Dùng tài khoản GPT đã chọn trên máy.").classes("text-label-m text-muted")
+                controls["gpt_status_label"] = ui.label(gpt_image_session["status"]).classes("text-body-s text-brand break-words mb-1")
+                ui.label(
+                    "Tài khoản và access token được lưu không mã hóa trong dữ liệu riêng của tool. Không dùng cookie Selenium cũ. Backend phoma vẫn có thể bị giới hạn hoặc yêu cầu xác minh; khi đó tool báo lỗi/dừng để bạn kiểm tra."
+                ).classes("text-label-m text-muted mb-2")
+
                 image_model_value = (
                     settings.get("image_model")
                     if settings.get("image_model") in IMAGE_MODELS
                     else IMAGE_MODELS[0]
                 )
-                fields["image_model"] = ui.select(
-                    list(IMAGE_MODELS),
-                    label="Model vẽ ảnh ChatGPT",
-                    value=image_model_value,
-                    on_change=lambda e: change("image_model", e.value),
-                ).props("outlined dense").classes("w-full mb-2")
+                with ui.row().classes("w-full items-center gap-3 mb-2 flex-wrap"):
+                    fields["image_model"] = ui.select(
+                        list(IMAGE_MODELS),
+                        label="Model vẽ ảnh ChatGPT",
+                        value=image_model_value,
+                        on_change=lambda e: change("image_model", e.value),
+                    ).props("outlined dense").classes("w-48")
+                    fields["image_cleanup"] = ui.checkbox(
+                        "Ẩn hội thoại sau khi tạo ảnh",
+                        value=settings["image_cleanup"],
+                        on_change=lambda e: change("image_cleanup", bool(e.value)),
+                    )
                 fields["image_prompt"] = ui.textarea(
-                    "Prompt vẽ lại thumbnail",
+                    "Prompt chung vẽ lại thumbnail",
                     value=settings["image_prompt"],
                     on_change=lambda e: change("image_prompt", e.value),
-                ).props("outlined rows=3").classes("w-full mb-2")
-                fields["image_cleanup"] = ui.switch(
-                    "Xóa đoạn chat ChatGPT tạm sau khi tải ảnh",
-                    value=settings["image_cleanup"],
-                    on_change=lambda e: change("image_cleanup", bool(e.value)),
-                )
+                ).props("outlined rows=3").classes("w-full")
 
             with app_card():
                 with section_header("Muse AI (Chỉ dùng Cookie — tự đổi acc khi hết quota)", "Dùng ảnh mới theo đúng tên MP3 để vẽ video nền."):
@@ -586,9 +742,9 @@ def create_all_in_one_page() -> None:
 
                 with ui.row().classes("w-full gap-2 mb-2"):
                     controls["muse_name_input"] = ui.input("Tên gợi nhớ (tùy chọn)").props("outlined dense").classes("w-44")
-                    controls["muse_cookie_input"] = ui.input(
+                    controls["muse_cookie_input"] = ui.textarea(
                         "Dán Cookie Muse AI (JSON / Netscape / Header)"
-                    ).props("outlined dense").classes("flex-1")
+                    ).props("outlined dense rows=2").classes("flex-1")
                     ui.button("Thêm", icon="add", on_click=add_muse_cookie_raw).classes("app-button-primary")
 
                 with ui.row().classes("w-full gap-2 mb-3 flex-wrap"):

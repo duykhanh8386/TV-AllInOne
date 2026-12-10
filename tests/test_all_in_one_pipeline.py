@@ -5,6 +5,9 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import requests
 
 import src.all_in_one_pipeline as aio_mod
 from src.all_in_one_pipeline import (
@@ -12,7 +15,11 @@ from src.all_in_one_pipeline import (
     PIPELINE_MANIFEST_NAME,
     is_auto_seo_eligible,
 )
-from src.module.upload_video_module import VideoProcessingResult, VideoProcessingState
+from src.module.upload_video_module import (
+    VideoProcessingResult,
+    VideoProcessingState,
+    _sanitize_title,
+)
 from src.muse_cookie_engine import MuseCookieAccountStore
 
 
@@ -440,6 +447,211 @@ class AllInOnePipelineTests(unittest.TestCase):
         del_text = Path("web/components/delete_back_flow.py").read_text(encoding="utf-8")
         self.assertIn('{"loop_transition": True, "match_music_by_name": True, "audio_language": "en"}', add_text)
         self.assertIn('{"loop_transition": True, "match_music_by_name": True}', del_text)
+
+    def test_long_sanitized_title_and_intermittent_cleanup_and_isolated_stage_no_ref_browser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = MemoryStorage()
+            long_stem = "A" * 105 + " Long Tail"
+            mp3_dir = _setup_mp3_folder(tmp_path, (f"{long_stem}.mp3",))
+            out_dir = tmp_path / "custom_out"
+            events = {"ref_inits": 0, "published_titles": [], "recovery_calls": []}
+
+            def make_ref():
+                events["ref_inits"] += 1
+                return types.SimpleNamespace(
+                    find=lambda *a, **kw: {
+                        "video_id": "ref999",
+                        "title": "Ref SEO",
+                        "description": "Ref Desc",
+                        "thumbnail": "https://i.ytimg.com/vi/ref999/maxresdefault.jpg",
+                    },
+                    close=lambda: None,
+                )
+
+            class FakeThumb:
+                def publish(self, channel_id, video_id, thumb_path, reference, publish_at, **kwargs):
+                    events["published_titles"].append(kwargs.get("expected_title"))
+                    return {"verified": True, "playlist_id": "PL1"}
+
+            fake_upload = types.SimpleNamespace(
+                upload=lambda **kw: {"frontend_upload_id": "f1", "scotty_resource_id": "s1"},
+                create_video=lambda **kw: "vid_long_1",
+                get_processing_status=lambda cid, vid: VideoProcessingResult(state=VideoProcessingState.PROCESSED),
+                _get_video_info=lambda **kw: types.SimpleNamespace(id="vid_long_1", duration_ms=100000, audio_language="en"),
+            )
+            fake_audio = types.SimpleNamespace(add=lambda **kw: 200, get_original_audio_language=lambda vid, cid: "en")
+            fake_list = types.SimpleNamespace(list_all_videos=lambda cid, **kw: ([], None))
+
+            ctrl = AllInOnePipelineController(
+                storage=storage,
+                muse_store=MuseCookieAccountStore(tmp_path / "muse.json"),
+                reference_factory=make_ref,
+                image_factory=lambda s: types.SimpleNamespace(
+                    ensure_ready=lambda **kw: True,
+                    generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
+                    close=lambda: None,
+                ),
+                muse_factory=lambda h: types.SimpleNamespace(
+                    generate_video=lambda img, out, pr, **kw: (
+                        Path(out).parent.mkdir(parents=True, exist_ok=True),
+                        Path(out).write_bytes(b"V"),
+                        Path(out),
+                    )[2],
+                    close=lambda: None,
+                ),
+                thumbnail_factory=FakeThumb,
+                upload_module=fake_upload,
+                audio_module=fake_audio,
+                list_module=fake_list,
+                channel_lookup=lambda cid: _make_channel(cid),
+                duration_probe=lambda p: 100.0,
+                download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"R"), dst)[1],
+                normalize_thumb_fn=lambda s, d: (Path(d).write_bytes(b"J"), d)[1],
+                jpg_to_png_fn=lambda s, d: (Path(d).write_bytes(b"P"), d)[1],
+                intermittent_audio_fn=lambda **kw: (Path(kw["audio_out"]).write_bytes(b"AUD"), 100.0)[1],
+                mux_fn=lambda **kw: Path(kw["video_out"]).write_bytes(b"FINAL"),
+                multiply_audio_fn=lambda **kw: Path(kw["output_file"]).write_bytes(b"X"),
+                processing_poll_interval=0.0,
+            )
+            with patch.object(
+                aio_mod,
+                "register_audio_recovery",
+                side_effect=lambda **kw: (events["recovery_calls"].append(kw), True)[1],
+            ):
+                ctrl.change_settings(
+                    channel_id="UC_TEST_CHANNEL_00000001",
+                    mp3_folder=str(mp3_dir),
+                    output_folder=str(out_dir),
+                    flow_mode="add_audio_flow",
+                    auto_seo_enabled=True,
+                )
+                ctrl.scan_mp3_folder()
+
+                # Seed png + mp4 directly to test isolated flow_upload does not launch reference browser
+                img_dir = mp3_dir / "all_in_one_images"
+                vid_dir = mp3_dir / "all_in_one_videos"
+                img_dir.mkdir(parents=True, exist_ok=True)
+                vid_dir.mkdir(parents=True, exist_ok=True)
+                (img_dir / f"{long_stem}.png").write_bytes(b"PNG")
+                (img_dir / f"{long_stem}.jpg").write_bytes(b"JPG")
+                (vid_dir / f"{long_stem}.mp4").write_bytes(b"MP4")
+                ctrl.scan_mp3_folder()
+
+                ctrl.start("flow_upload", wait=True)
+                self.assertEqual(events["ref_inits"], 0)
+                self.assertFalse(any(p.suffix == ".m4a" for p in out_dir.iterdir()))
+
+                # Run full: still finishes auto_seo with sanitized expected_title (<=100 chars, no < >)
+                ctrl.start("full", wait=True)
+
+            item = ctrl.snapshot()["items"][0]
+            self.assertEqual(item["uploaded_title"], _sanitize_title(long_stem))
+            self.assertEqual(events["published_titles"], [_sanitize_title(long_stem)])
+            self.assertEqual(len(events["published_titles"][0]), 100)
+            self.assertTrue(events["recovery_calls"][0]["merge_languages"])
+
+    def test_failed_audio_is_retried_and_retry_distinguishes_transient_vs_permanent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = MemoryStorage()
+            mp3_dir = _setup_mp3_folder(tmp_path, ("Retry Song.mp3",))
+            call_log = []
+            state = {"attempt": 0}
+
+            class SelectiveAudio:
+                def add(self, **kw):
+                    lang = kw["language"]
+                    kind = kw.get("audio_content_type", "dub")
+                    call_log.append((kind, lang))
+                    if kind == "descriptive":
+                        return 200
+                    if lang == "ja":
+                        state["attempt"] += 1
+                        if state["attempt"] == 1:
+                            # Non-retryable permanent error: should fail immediately without sleeping/retrying
+                            raise RuntimeError("invalid track")
+                        if state["attempt"] == 2:
+                            # Retryable ConnectionError on second pipeline run: retries inline and succeeds
+                            raise requests.exceptions.ConnectionError("transient drop")
+                    return 200
+
+                def get_original_audio_language(self, vid, cid):
+                    return "en"
+
+            fake_upload = types.SimpleNamespace(
+                upload=lambda **kw: {"frontend_upload_id": "f1", "scotty_resource_id": "s1"},
+                create_video=lambda **kw: "vid_retry_1",
+                get_processing_status=lambda cid, vid: VideoProcessingResult(state=VideoProcessingState.PROCESSED),
+                _get_video_info=lambda **kw: types.SimpleNamespace(id="vid_retry_1", duration_ms=90000, audio_language="en"),
+            )
+
+            ctrl = AllInOnePipelineController(
+                storage=storage,
+                muse_store=MuseCookieAccountStore(tmp_path / "muse.json"),
+                reference_factory=lambda: types.SimpleNamespace(
+                    find=lambda *a, **kw: {"video_id": "r1", "title": "T", "description": "D", "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg"},
+                    close=lambda: None,
+                ),
+                image_factory=lambda s: types.SimpleNamespace(
+                    ensure_ready=lambda **kw: True,
+                    generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
+                    close=lambda: None,
+                ),
+                muse_factory=lambda h: types.SimpleNamespace(
+                    generate_video=lambda img, out, pr, **kw: (Path(out).parent.mkdir(parents=True, exist_ok=True), Path(out).write_bytes(b"V"), Path(out))[2],
+                    close=lambda: None,
+                ),
+                thumbnail_factory=lambda: types.SimpleNamespace(publish=lambda *a, **kw: {"verified": True, "playlist_id": "PL1"}),
+                upload_module=fake_upload,
+                audio_module=SelectiveAudio(),
+                list_module=types.SimpleNamespace(list_all_videos=lambda cid, **kw: ([], None)),
+                channel_lookup=lambda cid: _make_channel(cid),
+                duration_probe=lambda p: 90.0,
+                download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"R"), dst)[1],
+                normalize_thumb_fn=lambda s, d: (Path(d).write_bytes(b"J"), d)[1],
+                jpg_to_png_fn=lambda s, d: (Path(d).write_bytes(b"P"), d)[1],
+                intermittent_audio_fn=lambda **kw: (Path(kw["audio_out"]).write_bytes(b"A"), 90.0)[1],
+                mux_fn=lambda **kw: Path(kw["video_out"]).write_bytes(b"M"),
+                multiply_audio_fn=lambda **kw: Path(kw["output_file"]).write_bytes(b"X"),
+                processing_poll_interval=0.0,
+            )
+
+            with (
+                patch.object(aio_mod, "register_audio_recovery", return_value=True),
+                patch.object(aio_mod, "wait_interruptibly", return_value=None) as mock_wait,
+            ):
+                ctrl.change_settings(
+                    channel_id="UC_TEST_CHANNEL_00000001",
+                    mp3_folder=str(mp3_dir),
+                    flow_mode="add_audio_flow",
+                    audio_languages="ja en",
+                    auto_seo_enabled=False,
+                )
+                ctrl.scan_mp3_folder()
+                # Run 1: ja raises non-retryable RuntimeError once (no retry wait), en succeeds -> add_audio='unsuccessful'
+                ctrl.start("full", wait=True)
+                self.assertEqual(mock_wait.call_count, 0)
+                item_after_run1 = ctrl.snapshot()["items"][0]
+                self.assertEqual(item_after_run1["steps"]["add_audio"], "unsuccessful")
+
+                # Re-select and run again: en is skipped (already done), ja retries and recovers on transient ConnectionError
+                ctrl.set_selected({"Retry Song"})
+                ctrl.start("flow_upload", wait=True)
+                self.assertGreaterEqual(mock_wait.call_count, 1)
+                item_after_run2 = ctrl.snapshot()["items"][0]
+                self.assertEqual(item_after_run2["steps"]["add_audio"], "successful")
+                dub_calls = [lang for kind, lang in call_log if kind == "dub"]
+                self.assertEqual(dub_calls, ["ja", "en", "ja", "ja"])
+
+    def test_all_in_one_ui_chatgpt_phoma_controls(self):
+        ui_text = Path("web/components/all_in_one.py").read_text(encoding="utf-8")
+        self.assertIn("wait_for_user=False", ui_text)
+        self.assertNotIn("wait_for_user=True", ui_text)
+        self.assertIn('"Kiểm tra tài khoản"', ui_text)
+        self.assertIn('"Thêm tài khoản"', ui_text)
+        self.assertIn('"Thay session"', ui_text)
+        self.assertIn("password_toggle_button=True", ui_text)
 
 
 if __name__ == "__main__":
