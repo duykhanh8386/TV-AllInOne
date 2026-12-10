@@ -653,6 +653,100 @@ class AllInOnePipelineTests(unittest.TestCase):
         self.assertIn('"Thay session"', ui_text)
         self.assertIn("password_toggle_button=True", ui_text)
 
+    def test_full_pipeline_closes_ref_browser_after_each_find_seo_while_find_seo_only_keeps_it_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mp3_dir = tmp_path / "mp3"
+            mp3_dir.mkdir()
+            (mp3_dir / "Song A.mp3").write_bytes(b"MP3A")
+            (mp3_dir / "Song B.mp3").write_bytes(b"MP3B")
+
+            for action_name in ("find_seo", "full"):
+                events = []
+                storage = MemoryStorage()
+                ctrl = AllInOnePipelineController(
+                    storage=storage,
+                    muse_store=MuseCookieAccountStore(tmp_path / f"muse_{action_name}.json"),
+                    reference_factory=lambda ev=events: types.SimpleNamespace(
+                        find=lambda q, **kw: (
+                            ev.append(("find", q)),
+                            {
+                                "video_id": "r1",
+                                "title": q,
+                                "description": "D",
+                                "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg",
+                            },
+                        )[1],
+                        close=lambda: ev.append(("ref_close", None)),
+                    ),
+                    image_factory=lambda s, ev=events: types.SimpleNamespace(
+                        ensure_ready=lambda **kw: True,
+                        generate=lambda ref_p, pr, ref, base, **kw: (
+                            ev.append(("img", ref["title"])),
+                            Path(base + ".png").write_bytes(b"I"),
+                            base + ".png",
+                        )[2],
+                        close=lambda: None,
+                    ),
+                    muse_factory=lambda h: types.SimpleNamespace(
+                        generate_video=lambda img, out, pr, **kw: (
+                            Path(out).parent.mkdir(parents=True, exist_ok=True),
+                            Path(out).write_bytes(b"V"),
+                            Path(out),
+                        )[2],
+                        close=lambda: None,
+                    ),
+                    thumbnail_factory=lambda: types.SimpleNamespace(
+                        publish=lambda *a, **kw: {"verified": True, "playlist_id": "PL1"}
+                    ),
+                    upload_module=types.SimpleNamespace(
+                        upload=lambda **kw: {"frontend_upload_id": "f1", "scotty_resource_id": "s1"},
+                        create_video=lambda **kw: "vid1",
+                        get_processing_status=lambda cid, vid: VideoProcessingResult(state=VideoProcessingState.PROCESSED),
+                        _get_video_info=lambda **kw: types.SimpleNamespace(id="vid1", duration_ms=90000, audio_language="en"),
+                    ),
+                    audio_module=types.SimpleNamespace(add=lambda **kw: 200, get_original_audio_language=lambda v, c: "en"),
+                    list_module=types.SimpleNamespace(list_all_videos=lambda cid, **kw: ([], None)),
+                    channel_lookup=lambda cid: _make_channel(cid),
+                    duration_probe=lambda p: 90.0,
+                    download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"R"), dst)[1],
+                    normalize_thumb_fn=lambda s, d: (Path(d).write_bytes(b"J"), d)[1],
+                    jpg_to_png_fn=lambda s, d: (Path(d).write_bytes(b"P"), d)[1],
+                    intermittent_audio_fn=lambda **kw: (Path(kw["audio_out"]).write_bytes(b"A"), 90.0)[1],
+                    mux_fn=lambda **kw: Path(kw["video_out"]).write_bytes(b"M"),
+                    multiply_audio_fn=lambda **kw: Path(kw["output_file"]).write_bytes(b"X"),
+                    processing_poll_interval=0.0,
+                )
+                with patch.object(aio_mod, "register_audio_recovery", return_value=True):
+                    ctrl.change_settings(
+                        channel_id="UC_TEST_CHANNEL_00000001",
+                        mp3_folder=str(mp3_dir),
+                        flow_mode="add_audio_flow",
+                        audio_languages="en",
+                        auto_seo_enabled=False,
+                    )
+                    ctrl.scan_mp3_folder()
+                    ctrl.start(action_name, wait=True)
+
+                if action_name == "find_seo":
+                    self.assertEqual(
+                        events,
+                        [("find", "Song A"), ("find", "Song B"), ("ref_close", None)],
+                    )
+                else:
+                    self.assertEqual(
+                        events,
+                        [
+                            ("find", "Song A"),
+                            ("ref_close", None),
+                            ("img", "Song A"),
+                            ("find", "Song B"),
+                            ("ref_close", None),
+                            ("img", "Song B"),
+                            ("ref_close", None),
+                        ],
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

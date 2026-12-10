@@ -1306,7 +1306,14 @@ class AllInOnePipelineController:
                     self._progress(f"[{idx}/{len(selected)}] Đang xử lý: {item['stem']}…")
                     try:
                         if action in {"full", "find_seo"}:
-                            self._stage_find_seo(item, ref_browser)
+                            try:
+                                self._stage_find_seo(item, ref_browser)
+                            finally:
+                                if action == "full" and ref_browser is not None:
+                                    try:
+                                        ref_browser.close()
+                                    except Exception:
+                                        pass
                         if action in {"full", "redraw_thumb"}:
                             self._stage_redraw_thumb(item, settings, image_gen, img_dir)
                         if action in {"full", "muse_video"}:

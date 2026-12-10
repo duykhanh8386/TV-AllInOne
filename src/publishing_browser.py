@@ -38,7 +38,9 @@ from src.video_publishing import (
 
 
 class PublishingBrowserError(ValueError):
-    pass
+    def __init__(self, message="", *, retryable_http: bool = False):
+        super().__init__(message)
+        self.retryable_http = bool(retryable_http)
 
 
 class ChatGPTSessionNeedsAction(PublishingBrowserError):
@@ -224,9 +226,79 @@ def loaded_search_results(driver):
     return {"candidates": []} if page.get("empty") else None
 
 
+_UNAVAILABLE_REASON_MARKERS = (
+    "private", "riêng tư", "unavailable", "không có sẵn",
+    "removed", "đã bị xóa", "terminated", "copyright",
+    "bản quyền", "members-only", "hội viên", "age", "độ tuổi",
+)
+
+
+def _is_private_or_unavailable_reason(status: str, reason: str) -> bool:
+    st = str(status or "").upper()
+    if st in {"ERROR", "UNPLAYABLE"}:
+        return True
+    lower = str(reason or "").casefold()
+    return any(marker in lower for marker in _UNAVAILABLE_REASON_MARKERS)
+
+
+def _extract_yt_json(html: str, var_name: str) -> dict | None:
+    if not html:
+        return None
+    pattern = re.compile(
+        rf"(?:var\s+|window\[['\"]|window\.){re.escape(var_name)}(?:['\"]\])?\s*=\s*\{{"
+    )
+    match = pattern.search(html)
+    if not match:
+        return None
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(html, match.end() - 1)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _parse_reference_player(identifier: str, query: str, player) -> dict:
+    if not isinstance(player, dict):
+        raise PublishingBrowserError(
+            "Không đọc được title/description của video tham chiếu.",
+            retryable_http=True,
+        )
+    data = player.get("videoDetails") or {}
+    if data.get("videoId") != identifier:
+        playability = player.get("playabilityStatus")
+        playability = playability if isinstance(playability, dict) else {}
+        status = str(playability.get("status") or "").upper()
+        reason = str(playability.get("reason") or "").strip()
+        if not reason and isinstance(playability.get("messages"), list):
+            reason = " ".join(str(m).strip() for m in playability["messages"] if str(m).strip())
+        if status == "LOGIN_REQUIRED" and not _is_private_or_unavailable_reason(status, reason):
+            raise PublishingBrowserError(
+                f"YouTube yêu cầu xác minh không phải bot ({reason or status}).",
+                retryable_http=True,
+            )
+        if reason:
+            raise PublishingBrowserError(
+                f"Video {identifier} không khả dụng ({status or 'ERROR'}: {reason})."
+            )
+        raise PublishingBrowserError("Không đọc được đúng video tham chiếu; video có thể không còn khả dụng.")
+    title, description = data.get("title"), data.get("shortDescription")
+    thumbnails = data.get("thumbnail", {}).get("thumbnails") or []
+    if not isinstance(title, str) or not title or not isinstance(description, str) or not thumbnails:
+        raise PublishingBrowserError("Video tham chiếu thiếu title, description hoặc thumbnail.")
+    if len(title.encode("utf-16-le")) > 200 or len(description.encode("utf-16-le")) > 10000:
+        raise PublishingBrowserError("Metadata nguồn vượt giới hạn YouTube; không thể chép nguyên văn.")
+    return {"video_id": identifier, "url": "https://www.youtube.com/watch?v=" + identifier,
+            "title": title, "description": description,
+            "thumbnail": max(thumbnails, key=lambda item: item.get("width", 0))["url"], "query": query,
+            "duration_seconds": positive_seconds(data.get("lengthSeconds"))}
+
+
 class YouTubeReferenceBrowser:
+    MAX_FALLBACK_READS = 5
+
     def __init__(self):
         self.driver = None
+        self._prefer_http_watch = False
 
     def _browser(self):
         if self.driver is None:
@@ -260,27 +332,96 @@ class YouTubeReferenceBrowser:
             identifiers.append(identifier)
         return list(dict.fromkeys(identifiers))
 
-    def _read_reference(self, identifier, query):
+    def _read_reference_http(self, identifier, query):
+        import requests
+
+        check_stopped()
+        response = requests.get(
+            "https://www.youtube.com/watch?v=" + identifier,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=(10, 20),
+        )
+        check_stopped()
+        if response.status_code != 200:
+            raise PublishingBrowserError(f"Không tải được trang video tham chiếu (HTTP {response.status_code}).")
+        player = _extract_yt_json(response.text, "ytInitialPlayerResponse")
+        return _parse_reference_player(identifier, query, player)
+
+    def _read_reference_browser(self, identifier, query):
         driver = self._browser()
         try:
             driver.get("https://www.youtube.com/watch?v=" + identifier)
         except TimeoutException:
             pass
-        player = wait_for(lambda: driver.execute_script("return window.ytInitialPlayerResponse"),
-                          message="Không đọc được title/description của video tham chiếu.")
-        data = player.get("videoDetails") or {}
-        if data.get("videoId") != identifier:
-            raise PublishingBrowserError("Không đọc được đúng video tham chiếu; video có thể không còn khả dụng.")
-        title, description = data.get("title"), data.get("shortDescription")
-        thumbnails = data.get("thumbnail", {}).get("thumbnails") or []
-        if not isinstance(title, str) or not title or not isinstance(description, str) or not thumbnails:
-            raise PublishingBrowserError("Video tham chiếu thiếu title, description hoặc thumbnail.")
-        if len(title.encode("utf-16-le")) > 200 or len(description.encode("utf-16-le")) > 10000:
-            raise PublishingBrowserError("Metadata nguồn vượt giới hạn YouTube; không thể chép nguyên văn.")
-        return {"video_id": identifier, "url": "https://www.youtube.com/watch?v=" + identifier,
-                "title": title, "description": description,
-                "thumbnail": max(thumbnails, key=lambda item: item.get("width", 0))["url"], "query": query,
-                "duration_seconds": positive_seconds(data.get("lengthSeconds"))}
+        timeout_message = "Không đọc được title/description của video tham chiếu."
+
+        def _loaded_player():
+            player = driver.execute_script("return window.ytInitialPlayerResponse")
+            if not isinstance(player, dict):
+                return None
+            if (player.get("videoDetails") or {}).get("videoId") == identifier:
+                return player
+            if player.get("playabilityStatus"):
+                try:
+                    current_url = driver.execute_script("return location.href")
+                except WebDriverException:
+                    current_url = ""
+                if not isinstance(current_url, str) or not current_url.startswith("http") or identifier in current_url:
+                    return player
+            return None
+
+        try:
+            player = wait_for(_loaded_player, message=timeout_message)
+        except PublishingBrowserError as exc:
+            if str(exc) == timeout_message and not exc.retryable_http:
+                raise PublishingBrowserError(str(exc), retryable_http=True) from None
+            raise
+        return _parse_reference_player(identifier, query, player)
+
+    def _read_reference(self, identifier, query):
+        tried_http = False
+        if self._prefer_http_watch:
+            tried_http = True
+            try:
+                return self._read_reference_http(identifier, query)
+            except TaskStopped:
+                raise
+            except PublishingBrowserError as http_exc:
+                if not http_exc.retryable_http:
+                    raise
+            except Exception:
+                pass
+
+        try:
+            return self._read_reference_browser(identifier, query)
+        except TaskStopped:
+            raise
+        except WebDriverException as browser_exc:
+            self.close()
+            if tried_http:
+                raise browser_exc
+            try:
+                found = self._read_reference_http(identifier, query)
+                self._prefer_http_watch = True
+                return found
+            except TaskStopped:
+                raise
+            except Exception:
+                raise browser_exc
+        except PublishingBrowserError as browser_exc:
+            if browser_exc.retryable_http and not tried_http:
+                try:
+                    found = self._read_reference_http(identifier, query)
+                    self._prefer_http_watch = True
+                    return found
+                except TaskStopped:
+                    raise
+                except Exception:
+                    raise browser_exc
+            raise
 
     def find(self, query, *, source_title="", duration_seconds=None, exclude_ids=()):
         """Prefer a filename ID, then a duration match (<2s), then rank one."""
@@ -289,14 +430,19 @@ class YouTubeReferenceBrowser:
         query = reference_search_query(query) or reference_search_query(source_title)
         target = positive_seconds(duration_seconds)
         cache = {}
+        last_error = ""
 
         def read(identifier):
+            nonlocal last_error
             if identifier not in cache:
                 check_stopped()
                 try:
                     cache[identifier] = self._read_reference(identifier, query)
-                except (PublishingBrowserError, WebDriverException):
+                except (PublishingBrowserError, WebDriverException) as exc:
                     check_stopped()
+                    detail = str(exc or "").strip()
+                    if detail:
+                        last_error = detail
                     cache[identifier] = None
             return cache[identifier]
 
@@ -314,11 +460,19 @@ class YouTubeReferenceBrowser:
                 return selected(found, "id", "ID cuối tên: " + preferred_id, found.get("duration_seconds"))
         if not query:
             raise PublishingBrowserError("Không có tên bài nhạc để tìm kiếm sau khi đọc ID cuối tên.")
-        driver = self._browser()
-        try:
-            driver.get("https://www.youtube.com/results?search_query=" + quote(query, safe=""))
-        except TimeoutException:
-            pass
+        search_url = "https://www.youtube.com/results?search_query=" + quote(query, safe="")
+        for attempt in range(2):
+            driver = self._browser()
+            try:
+                driver.get(search_url)
+                break
+            except TimeoutException:
+                break
+            except WebDriverException:
+                if attempt == 0:
+                    self.close()
+                    continue
+                raise
         results = wait_for(lambda: loaded_search_results(driver), timeout=45,
                            message="YouTube chưa tải xong danh sách kết quả tìm kiếm. Chưa thể kết luận không có video; kiểm tra cửa sổ YouTube rồi tìm lại tham chiếu.")
         candidates, seen = [], set(excluded)
@@ -342,11 +496,21 @@ class YouTubeReferenceBrowser:
                 if seconds is not None and abs(seconds - target) < 2:
                     delta = abs(seconds - target)
                     return selected(found, "duration", f"Khớp thời lượng (lệch {delta:.3f} giây)", seconds)
-        first_id, first_seconds = candidates[0]
-        found = read(first_id)
-        if not found:
-            raise PublishingBrowserError("Không đọc được metadata của kết quả tìm kiếm đầu tiên; chưa chọn video thay thế.")
-        return selected(found, "first", "Kết quả tìm kiếm đầu tiên", positive_seconds(found.get("duration_seconds")) or first_seconds)
+        fallback_checks = 0
+        for rank, (candidate_id, candidate_seconds) in enumerate(candidates):
+            if candidate_id not in cache:
+                if fallback_checks >= self.MAX_FALLBACK_READS:
+                    break
+                fallback_checks += 1
+            found = read(candidate_id)
+            if found:
+                label = "Kết quả tìm kiếm đầu tiên" if rank == 0 else f"Kết quả tìm kiếm khả dụng đầu tiên (#{rank + 1})"
+                return selected(found, "first", label, positive_seconds(found.get("duration_seconds")) or candidate_seconds)
+        if last_error:
+            raise PublishingBrowserError(
+                f"Không đọc được metadata của kết quả tìm kiếm đầu tiên ({last_error}); chưa chọn video thay thế."
+            )
+        raise PublishingBrowserError("Không đọc được metadata của kết quả tìm kiếm đầu tiên; chưa chọn video thay thế.")
 
     def close(self):
         close_driver(self.driver)

@@ -287,6 +287,116 @@ class ReferencePriorityTests(unittest.TestCase):
         self.assertEqual(found["video_id"], VIDEO)
         self.driver.get.assert_called_once_with("https://www.youtube.com/results?search_query=AC%2FDC")
 
+    def test_blocked_preferred_id_in_first_search_result_skips_to_next_readable(self):
+        self.driver.execute_script.return_value = {
+            "contents": [result("ZoHtnOPSE80", 90), result("Def123_-XYZ", 95)]
+        }
+
+        def read(identifier, _query):
+            if identifier == "ZoHtnOPSE80":
+                raise PublishingBrowserError("Video ZoHtnOPSE80 không khả dụng (LOGIN_REQUIRED: Video riêng tư).")
+            return source(identifier, 95)
+
+        with patch.object(self.browser, "_read_reference", side_effect=read) as read_mock:
+            found = self.browser.find("Song [ZoHtnOPSE80].mp3", duration_seconds=60)
+        self.assertEqual(found["video_id"], "Def123_-XYZ")
+        self.assertEqual(found["selection"], "first")
+        self.assertIn("#2", found["selection_label"])
+        self.assertEqual([c.args[0] for c in read_mock.call_args_list], ["ZoHtnOPSE80", "Def123_-XYZ"])
+
+    def test_unreadable_first_search_result_falls_back_to_next_readable(self):
+        self.driver.execute_script.return_value = {
+            "contents": [result(VIDEO, 90), result("Def123_-XYZ", 120)]
+        }
+
+        def read(identifier, _query):
+            if identifier == VIDEO:
+                raise PublishingBrowserError("Video unavailable")
+            return source(identifier, 120)
+
+        with patch.object(self.browser, "_read_reference", side_effect=read):
+            found = self.browser.find("Song", duration_seconds=60)
+        self.assertEqual(found["video_id"], "Def123_-XYZ")
+        self.assertEqual(found["selection"], "first")
+
+    def test_fallback_caps_at_five_candidates_and_reports_last_error(self):
+        self.driver.execute_script.return_value = {
+            "contents": [result(f"Vid{i:08d}", 90) for i in range(7)]
+        }
+        with patch.object(self.browser, "_read_reference", side_effect=PublishingBrowserError("Video blocked")) as read_mock, \
+                self.assertRaisesRegex(PublishingBrowserError, "Video blocked"):
+            self.browser.find("Song", duration_seconds=60)
+        self.assertEqual(read_mock.call_count, 5)
+
+    def test_read_reference_falls_back_to_http_on_bot_check_and_webdriver_error_only(self):
+        self.driver.execute_script.side_effect = [
+            {"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot"}},
+            "https://www.youtube.com/watch?v=" + VIDEO,
+        ]
+        with patch.object(self.browser, "_read_reference_http", return_value=source(VIDEO, 123)) as http_mock:
+            found = self.browser._read_reference(VIDEO, "Song")
+        self.assertEqual(found["video_id"], VIDEO)
+        self.assertTrue(self.browser._prefer_http_watch)
+        http_mock.assert_called_once_with(VIDEO, "Song")
+
+        browser2 = YouTubeReferenceBrowser()
+        dead_driver = Mock()
+        dead_driver.get.side_effect = WebDriverException("disconnected")
+        with patch.object(browser2, "_browser", return_value=dead_driver), \
+                patch.object(browser2, "close") as close_mock, \
+                patch.object(browser2, "_read_reference_http", return_value=source(VIDEO, 123)) as http_mock2:
+            found2 = browser2._read_reference(VIDEO, "Song")
+        self.assertEqual(found2["video_id"], VIDEO)
+        self.assertTrue(browser2._prefer_http_watch)
+        close_mock.assert_called_once()
+        http_mock2.assert_called_once_with(VIDEO, "Song")
+
+        browser3 = YouTubeReferenceBrowser()
+        driver3 = Mock()
+        driver3.execute_script.side_effect = [
+            {"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Video riêng tư"}},
+            "https://www.youtube.com/watch?v=" + VIDEO,
+        ]
+        with patch.object(browser3, "_browser", return_value=driver3), \
+                patch("src.publishing_browser.wait_for", side_effect=immediate_wait), \
+                patch.object(browser3, "_read_reference_http") as http_mock3, \
+                self.assertRaisesRegex(PublishingBrowserError, "Video riêng tư"):
+            browser3._read_reference(VIDEO, "Song")
+        http_mock3.assert_not_called()
+
+    def test_read_reference_http_extracts_json_with_semicolon_brace_in_description(self):
+        payload = {
+            "videoDetails": {
+                "videoId": VIDEO,
+                "title": "Song Title",
+                "shortDescription": "Line }; tricky\nEnd",
+                "lengthSeconds": "90",
+                "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/abc/hqdefault.jpg", "width": 480}]},
+            }
+        }
+        html = f"<html><script>var ytInitialPlayerResponse = {json.dumps(payload)};</script></html>"
+        fake_response = SimpleNamespace(status_code=200, text=html)
+        with patch("requests.get", return_value=fake_response) as get_mock:
+            found = self.browser._read_reference_http(VIDEO, "Song")
+        self.assertEqual(found["description"], "Line }; tricky\nEnd")
+        self.assertEqual(found["duration_seconds"], 90)
+        get_mock.assert_called_once()
+
+    def test_dead_driver_during_search_recreates_driver_once(self):
+        dead_driver = Mock()
+        dead_driver.get.side_effect = WebDriverException("chrome not reachable")
+        fresh_driver = Mock()
+        fresh_driver.execute_script.return_value = {"contents": [result(VIDEO, 60)]}
+        browser = YouTubeReferenceBrowser()
+        with patch.object(browser, "_browser", side_effect=[dead_driver, fresh_driver]), \
+                patch.object(browser, "close") as close_mock, \
+                patch("src.publishing_browser.wait_for", side_effect=immediate_wait), \
+                patch.object(browser, "_read_reference", return_value=source(VIDEO, 60)):
+            found = browser.find("Song", duration_seconds=60)
+        self.assertEqual(found["video_id"], VIDEO)
+        close_mock.assert_called_once()
+        fresh_driver.get.assert_called_once()
+
 
 @unittest.skipUnless(os.environ.get("TV_PUBLISHING_BROWSER_TESTS") == "1", "opt-in localhost Chrome test")
 class SearchDomIntegrationTests(unittest.TestCase):
