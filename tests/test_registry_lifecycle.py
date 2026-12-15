@@ -7,7 +7,8 @@ from src import audio_recovery as recovery
 from src.audio_recovery import _get_registered_video_scan_statuses
 from src.registry_lifecycle import (
     AUTO_RECOVERY_SECONDS, DAY_SECONDS, filter_registry_videos,
-    newest_registry_video_ids, registry_expired, sync_registry_metadata,
+    newest_registry_video_ids, prioritized_registry_video_ids,
+    registry_expired, sync_registry_metadata,
 )
 import test_auto_registry as fixtures
 import test_registry_descriptions as audio_fixtures
@@ -91,6 +92,34 @@ class RegistryLifecycleTests(fixtures.RegistryStorage, unittest.TestCase):
         self.assertEqual(newest_registry_video_ids(state, "channel-a", entries), ["newest", "middle", "oldest"])
         self.assertEqual(newest_registry_video_ids({}, "a", {"one": {}, "two": {}}), ["two", "one"])
 
+    def test_prioritized_registry_puts_one_newest_public_first_then_highest_views(self):
+        self.enroll("mid-low", age=2, published_age=2)
+        self.enroll("newest-low", age=1, published_age=0.2)
+        self.enroll("hit-top", age=10, published_age=10)
+        self.enroll("hit-second", age=8, published_age=8)
+        self.enroll("scheduled-wait", age=0.1, published_age=None)
+        state = recovery.get_audio_recovery_state()
+        meta = state["registry_metadata"]["channel-a"]
+        meta["mid-low"]["view_count"] = 250
+        meta["newest-low"]["view_count"] = 40
+        meta["hit-top"]["view_count"] = 180_000
+        meta["hit-second"]["view_count"] = 45_000
+        self.manager.save_state("audio_recovery", state)
+        state = recovery.get_audio_recovery_state()
+        entries = {
+            key: state["entries"]["channel-a"][key]
+            for key in ("mid-low", "newest-low", "hit-top", "hit-second", "scheduled-wait")
+        }
+        self.assertEqual(
+            prioritized_registry_video_ids(state, "channel-a", entries),
+            ["newest-low", "hit-top", "hit-second", "mid-low", "scheduled-wait"],
+        )
+        without_newest = {key: entries[key] for key in entries if key != "newest-low"}
+        self.assertEqual(
+            prioritized_registry_video_ids(state, "channel-a", without_newest, reference_entries=entries),
+            ["hit-top", "hit-second", "mid-low", "scheduled-wait"],
+        )
+
     def test_visibility_titles_are_cached_without_changing_audio_history(self):
         before = recovery.get_audio_recovery_state()
         recovery._cache_registry_titles("channel-a", {"video-shared": "Tên video gốc", "removed": "Ignore"})
@@ -171,6 +200,46 @@ class RegistryLifecycleCycleTests(audio_fixtures.RegistryAudioFixture, unittest.
         self.assertEqual(self.visibility.call_args.args[1], ["newest", "middle", "oldest"])
         self.assertEqual([call.kwargs["id_video"] for call in self.add.call_args_list],
                          ["newest", "newest", "middle", "middle", "oldest", "oldest"])
+
+    async def test_real_cycle_persists_view_counts_and_prioritizes_newest_public_then_top_views(self):
+        from types import SimpleNamespace
+
+        state = {
+            "audio_content_types": ["descriptive"],
+            "entries": {
+                "channel": {
+                    "mid": {**copy.deepcopy(self.entry), "registered_at": NOW - 3 * DAY_SECONDS},
+                    "hit1": {**copy.deepcopy(self.entry), "registered_at": NOW - 12 * DAY_SECONDS},
+                    "newest": {**copy.deepcopy(self.entry), "registered_at": NOW - DAY_SECONDS},
+                    "hit2": {**copy.deepcopy(self.entry), "registered_at": NOW - 8 * DAY_SECONDS},
+                }
+            },
+        }
+        self.manager.save_state("audio_recovery", state)
+        rows = [
+            SimpleNamespace(id="mid", title="Mid", privacy="VIDEO_PRIVACY_PUBLIC", time_published_seconds=NOW - 3 * DAY_SECONDS, view_count=120),
+            SimpleNamespace(id="hit1", title="Hit 1", privacy="VIDEO_PRIVACY_PUBLIC", time_published_seconds=NOW - 12 * DAY_SECONDS, view_count=500_000),
+            SimpleNamespace(id="newest", title="Newest", privacy="VIDEO_PRIVACY_PUBLIC", time_published_seconds=NOW - 3600, view_count=15),
+            SimpleNamespace(id="hit2", title="Hit 2", privacy="VIDEO_PRIVACY_PUBLIC", time_published_seconds=NOW - 8 * DAY_SECONDS, view_count=85_000),
+        ]
+        self.fetch.side_effect = lambda ids, _channel: {
+            "videoTranslations": [{"videoId": video} for video in ids],
+            "audioTracks": [],
+        }
+        with (
+            patch("src.audio_recovery.time.time", return_value=NOW),
+            patch("src.audio_recovery._get_registered_video_scan_statuses", side_effect=_get_registered_video_scan_statuses),
+            patch("src.audio_recovery.list_videos_module.list_all_videos", return_value=(rows, None)),
+        ):
+            await recovery.run_audio_recovery_cycle(now=NOW)
+
+        saved = recovery.get_audio_recovery_state()["registry_metadata"]["channel"]
+        self.assertEqual(saved["hit1"]["view_count"], 500_000)
+        self.assertEqual(saved["newest"]["view_count"], 15)
+        self.assertEqual(
+            [call.kwargs["id_video"] for call in self.add.call_args_list],
+            ["newest", "newest", "hit1", "hit1", "hit2", "hit2", "mid", "mid"],
+        )
 
 
 class RegistryFilterUiTests(fixtures.RegistryStorage, unittest.TestCase):

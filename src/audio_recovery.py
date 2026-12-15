@@ -29,10 +29,12 @@ from src.audio_description_recovery import (
 from src.channel_store import channel_store
 from src.module.audio_module import update_audio_module
 from src.module.list_videos_module import list_videos_module
+from src.module.model import extract_video_view_count_optional
 from src.state_manager import state_manager
 from src.registry_lifecycle import (
-    DAY_SECONDS, registry_added_at, registry_expired, registry_published_at,
-    registry_title, sync_registry_metadata, newest_registry_video_ids,
+    DAY_SECONDS, latest_public_registry_video_id, prioritized_registry_video_ids,
+    registry_added_at, registry_expired, registry_published_at,
+    registry_title, registry_view_count, sync_registry_metadata,
 )
 from src.video_publishing import has_schedule_info
 from src.video_scan_dates import _status_indicates_draft, _timestamp
@@ -474,9 +476,10 @@ def _get_registered_video_scan_statuses(
         )
         titles = {}
         published_times = {}
+        view_counts = {}
         for video in videos:
             video_id = str(getattr(video, "id", "") or "").strip()
-            if video_id not in remaining:
+            if not video_id:
                 continue
             title = getattr(video, "title", "")
             if isinstance(title, str) and title.strip():
@@ -485,14 +488,22 @@ def _get_registered_video_scan_statuses(
                 published_ts = _timestamp(getattr(video, "time_published_seconds", None))
                 if published_ts is not None:
                     published_times[video_id] = published_ts
+            view_count = extract_video_view_count_optional(video)
+            if view_count is not None:
+                view_counts[video_id] = view_count
+            if video_id not in remaining:
+                continue
             matches_by_video_id[video_id] = _video_matches_recovery_scope(
                 video, video_scan_scope
             )
             remaining.discard(video_id)
 
-        if titles or published_times:
+        if titles or published_times or view_counts:
             _sync_registry_video_metadata(
-                channel_id, titles=titles, published_times=published_times,
+                channel_id,
+                titles=titles,
+                published_times=published_times,
+                view_counts=view_counts,
             )
 
         if not next_page_token or not remaining:
@@ -514,28 +525,37 @@ def _sync_registry_video_metadata(
     *,
     titles: dict[str, str] | None = None,
     published_times: dict[str, float] | None = None,
+    view_counts: dict[str, int] | None = None,
     now: float | None = None,
 ) -> None:
-    """Persist titles and public timestamps from visibility scans without extra requests."""
+    """Persist titles, public timestamps, and view counts from visibility scans."""
     current_time = float(now if now is not None else time.time())
     with _STATE_LOCK:
         state = _load_state()
+        changed = sync_registry_metadata(state, current_time)
         raw_metadata = state.get("registry_metadata")
         metadata = raw_metadata.get(channel_id, {}) if isinstance(raw_metadata, dict) else {}
         if not isinstance(metadata, dict):
             metadata = {}
-        changed = False
         for video_id, title in (titles or {}).items():
             if video_id in metadata and metadata[video_id].get("title") != title:
                 metadata[video_id]["title"] = title
                 changed = True
+        published_updated = False
         for video_id, published_ts in (published_times or {}).items():
             if video_id in metadata and _timestamp(metadata[video_id].get("published_at")) is None:
                 valid_published = _timestamp(published_ts)
                 if valid_published is not None:
                     metadata[video_id]["published_at"] = valid_published
                     changed = True
-        if sync_registry_metadata(state, current_time):
+                    published_updated = True
+        for video_id, view_count in (view_counts or {}).items():
+            if video_id in metadata and view_count is not None:
+                normalized_views = max(0, int(view_count))
+                if metadata[video_id].get("view_count") != normalized_views:
+                    metadata[video_id]["view_count"] = normalized_views
+                    changed = True
+        if published_updated and sync_registry_metadata(state, current_time):
             changed = True
         if changed:
             state_manager.save_state(RECOVERY_STATE_NAME, state)
@@ -1073,7 +1093,8 @@ def get_audio_recovery_registry_items() -> tuple[list[dict], list[dict]]:
         channel_enabled = _channel_is_in_recovery_scope(state, channel_id)
         excluded = set(disabled_videos.get(channel_id, []))
         channel_videos = []
-        for video_id in newest_registry_video_ids(state, channel_id, entries):
+        latest_public_id = latest_public_registry_video_id(state, channel_id, entries)
+        for video_id in prioritized_registry_video_ids(state, channel_id, entries):
             entry = entries[video_id]
             if not isinstance(entry, dict):
                 continue
@@ -1081,6 +1102,7 @@ def get_audio_recovery_registry_items() -> tuple[list[dict], list[dict]]:
             video_enabled = video_id not in excluded and not expired
             added_at = registry_added_at(state, channel_id, video_id)
             published_at = registry_published_at(state, channel_id, video_id)
+            view_count = registry_view_count(state, channel_id, video_id)
             trackers_by_type = {
                 kind: entry.get(track_state_prefix(kind) + "_processing_observations")
                 for kind in audio_types
@@ -1106,6 +1128,8 @@ def get_audio_recovery_registry_items() -> tuple[list[dict], list[dict]]:
                 "title": state["registry_metadata"][channel_id][video_id].get("title") or registry_title(entry),
                 "added_at": added_at,
                 "published_at": published_at,
+                "view_count": view_count,
+                "is_latest_public": video_id == latest_public_id,
                 "age_days": max(0, int((now - published_at) / DAY_SECONDS)) if published_at else None,
                 "expired": expired,
                 "date_estimated": bool(state["registry_metadata"][channel_id][video_id].get("date_estimated")),
@@ -1145,7 +1169,14 @@ def get_audio_recovery_registry_items() -> tuple[list[dict], list[dict]]:
             "completed_video_count": sum(video["audio_complete"] for video in channel_videos),
             "processing_warning_count": sum(len(video["processing_warnings"]) for video in channel_videos),
         })
-    videos.sort(key=lambda row: row.get("published_at") or row["added_at"] or 0, reverse=True)
+    videos.sort(
+        key=lambda row: (
+            1 if row.get("is_latest_public") else 0,
+            row.get("view_count", 0),
+            row.get("published_at") or row["added_at"] or 0,
+        ),
+        reverse=True,
+    )
     return channels, videos
 
 
@@ -2704,8 +2735,11 @@ async def run_audio_recovery_cycle(
                         )
                         return
 
-                    video_ids = newest_registry_video_ids(
-                        current_state or state, channel_id, eligible_entries,
+                    video_ids = prioritized_registry_video_ids(
+                        current_state or state,
+                        channel_id,
+                        eligible_entries,
+                        reference_entries=active_entries,
                     )
                     channel_requires_refresh = False
                     try:
@@ -2744,6 +2778,25 @@ async def run_audio_recovery_cycle(
                         for video_id in video_ids
                         if matches_by_video_id.get(video_id) is True
                     ], now=cycle_time)
+                    refreshed_state = get_audio_recovery_state()
+                    matching_set = set(matching_video_ids)
+                    active_after_scan = {
+                        video_id: active_entries[video_id]
+                        for video_id in _enabled_recovery_video_ids(
+                            channel_id, active_entries, now=cycle_time,
+                        )
+                        if video_id in active_entries
+                    }
+                    matching_video_ids = prioritized_registry_video_ids(
+                        refreshed_state,
+                        channel_id,
+                        {
+                            video_id: eligible_entries[video_id]
+                            for video_id in eligible_entries
+                            if video_id in matching_set
+                        },
+                        reference_entries=active_after_scan,
+                    )
                     outside_video_scope = [
                         video_id
                         for video_id in video_ids

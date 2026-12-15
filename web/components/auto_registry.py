@@ -157,6 +157,8 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
                     if item.get("added_at") else "Không rõ",
                 "age_label": f'{item["age_days"]} ngày'
                     if item.get("age_days") is not None else "Chờ công khai",
+                "view_count": int(item.get("view_count") or 0),
+                "view_count_label": f'{int(item.get("view_count") or 0):,}',
                 "inactive_reason": (
                     "" if item["enabled"]
                     else "Đã quá 20 ngày kể từ khi công khai" if item.get("expired")
@@ -448,6 +450,8 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
         if scope == "videos":
             table.add_slot("body-cell-age_days",
                 '<q-td :props="props">{{ props.row.age_label }}</q-td>')
+            table.add_slot("body-cell-view_count",
+                '<q-td :props="props">{{ props.row.view_count_label }}</q-td>')
         channel_action = (
             '<q-btn flat dense no-caps '
             ':label="props.row.enabled ? \'Deactive\' : \'Active\'" '
@@ -557,7 +561,8 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
             "được bỏ qua. Deactive video chỉ áp dụng cho ID đó. Trạng thái được lưu "
             "khi đóng và mở lại ứng dụng."
         ).classes("text-label-m text-muted")
-        ui.label("Ưu tiên video công khai mới nhất trước. Mỗi video được tự động theo dõi và nạp lại trong 20 ngày kể từ khi công khai; "
+        ui.label("Mỗi kênh ưu tiên quét 1 video mới công khai gần nhất trước, sau đó ưu tiên các video có lượt xem (view) cao nhất trong danh sách Registry. "
+                 "Mỗi video được tự động theo dõi và nạp lại trong 20 ngày kể từ khi công khai; "
                  "video quá 20 ngày công khai sẽ tự động Deactive và vẫn giữ trong danh sách. Bộ lọc dưới đây chỉ lọc danh sách, "
                  "không thay đổi phạm vi quét.").classes("text-label-m text-muted")
         with ui.tabs().classes("w-full") as tabs:
@@ -580,6 +585,7 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
                     {"name": "title", "label": "Tên video / nhạc", "field": "title"},
                     {"name": "published_date", "label": "Ngày công khai", "field": "published_date", "sortable": False},
                     {"name": "age_days", "label": "Số ngày công khai", "field": "age_days"},
+                    {"name": "view_count", "label": "Lượt xem", "field": "view_count"},
                     {"name": "added_date", "label": "Ngày thêm âm", "field": "added_date", "sortable": False},
                     {"name": "video_id", "label": "Video ID", "field": "video_id", "classes": "font-mono select-text"},
                     {"name": "channel_id", "label": "Channel ID", "field": "channel_id", "classes": "font-mono select-text"},

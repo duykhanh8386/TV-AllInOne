@@ -35,6 +35,7 @@ from src.audio_language import (
 )
 from src.audio_video_scan import (
     DEFAULT_RECENT_VIDEO_LIMIT,
+    LIMITED_VIDEO_SCAN_SCOPES,
     MAX_RECENT_VIDEO_LIMIT,
     VIDEO_SCAN_SCOPES,
     VIDEO_SCAN_SCOPE_LABELS,
@@ -558,6 +559,7 @@ def _video_snapshot(video: Video) -> dict:
         "time_published_seconds": video.time_published_seconds,
         "scheduled_publishing_details": video.scheduled_publishing_details,
         "visibility": video.visibility,
+        "view_count": int(getattr(video, "view_count", 0) or 0),
     }
 
 
@@ -577,6 +579,7 @@ def _video_from_snapshot(snapshot: dict) -> Video:
         time_published_seconds=snapshot.get("time_published_seconds", ""),
         scheduled_publishing_details=snapshot.get("scheduled_publishing_details", ""),
         visibility=snapshot.get("visibility", ""),
+        view_count=int(snapshot.get("view_count") or 0),
     )
 
 
@@ -1545,7 +1548,7 @@ def create_add_audio_page(*, delete_existing: bool = True):
         if recent_limit_input:
             recent_enabled = (
                 mode == "failed"
-                and video_source_state.get("scan_scope") in {"recent", "draft"}
+                and video_source_state.get("scan_scope") in LIMITED_VIDEO_SCAN_SCOPES
                 and not scan_runtime["running"]
             )
             if recent_enabled:
@@ -1595,7 +1598,7 @@ def create_add_audio_page(*, delete_existing: bool = True):
                 return
             last_scope = video_source_state.get("last_scan_scope") or "all"
             scope_label = VIDEO_SCAN_SCOPE_LABELS.get(last_scope, "video")
-            if last_scope in {"recent", "draft"} and video_source_state.get("last_scan_limit"):
+            if last_scope in LIMITED_VIDEO_SCAN_SCOPES and video_source_state.get("last_scan_limit"):
                 scope_label = (
                     f"{video_source_state.get('last_scan_limit') or 0} "
                     f"{VIDEO_SCAN_SCOPE_LABELS[last_scope]}"
@@ -1845,7 +1848,7 @@ def create_add_audio_page(*, delete_existing: bool = True):
                 video_source_state.get("recent_limit")
             )
             scan_label = VIDEO_SCAN_SCOPE_LABELS[scan_scope]
-            if scan_scope in {"recent", "draft"}:
+            if scan_scope in LIMITED_VIDEO_SCAN_SCOPES:
                 scan_label = f"{recent_limit} {VIDEO_SCAN_SCOPE_LABELS[scan_scope]}"
             if start_date:
                 scan_label += f", {scan_date_label(start_date, date_type=date_type)}"
@@ -1890,7 +1893,7 @@ def create_add_audio_page(*, delete_existing: bool = True):
             video_source_state["last_scan_date_type"] = date_type
             video_source_state["last_scan_end_date"] = scan_today().isoformat() if start_date else None
             video_source_state["last_scan_limit"] = (
-                recent_limit if scan_scope in {"recent", "draft"} else None
+                recent_limit if scan_scope in LIMITED_VIDEO_SCAN_SCOPES else None
             )
             replace_active_video_list(
                 [video.id for video in failed_videos],
@@ -3741,7 +3744,8 @@ def create_add_audio_page(*, delete_existing: bool = True):
                     on_change=on_recent_limit_change,
                 ).props("outlined disable").classes("w-44")
                 recent_limit_input.tooltip(
-                    "Áp dụng cho Bản nháp và Đăng gần nhất. Số video cần xử lý audio có thể ít hơn số video đã quét."
+                    "Áp dụng cho Bản nháp, Đăng gần nhất và View cao nhất (chỉ tính video đang công khai). "
+                    "Số video cần xử lý audio có thể ít hơn số video đã quét."
                 )
                 ui_refs["recent_limit_input"] = recent_limit_input
                 ui_refs["scan_start_date_input"] = create_scan_date_input(

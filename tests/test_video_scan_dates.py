@@ -121,16 +121,38 @@ class VideoScanDateTests(unittest.TestCase):
             cookies=[{"name": "SAPISID", "value": "test-value"}], cookie_string=lambda: "SAPISID=test-value",
         )
         payload = {"videos": [{"videoId": "video", "channelId": "channel", "title": "test",
-                               "timeCreatedSeconds": str(uploaded(20)), "timePublishedSeconds": str(uploaded(25))}]}
+                               "timeCreatedSeconds": str(uploaded(20)), "timePublishedSeconds": str(uploaded(25)),
+                               "publicMetrics": {"viewCount": "12,345"}}]}
         with (
             patch("src.module.list_videos_module.get_channels_info", return_value=channel),
             patch.object(module, "_get_session_token", return_value="test-token"),
             patch("src.module.list_videos_module.post_with_stop", return_value=SimpleNamespace(status_code=200, json=lambda: payload)),
         ):
             rows, _ = module.list_all_videos("channel")
+        self.assertEqual(rows[0].view_count, 12345)
         restored = _video_from_snapshot(_video_snapshot(rows[0]))
         self.assertEqual(restored.time_created_seconds, str(uploaded(20)))
         self.assertEqual(restored.time_published_seconds, str(uploaded(25)))
+        self.assertEqual(restored.view_count, 12345)
+
+    def test_top_views_scope_fetches_public_pages_and_returns_highest_view_videos(self):
+        page1 = [
+            video("low", 21, privacy="VIDEO_PRIVACY_PUBLIC", time_published_seconds=uploaded(21), view_count=50),
+            video("draft", 22, privacy="VIDEO_PRIVACY_PRIVATE", draft_status="DRAFT", view_count=999_999),
+            video("scheduled", 22, privacy="VIDEO_PRIVACY_PRIVATE", scheduled_publishing_details={"time": uploaded(25)}, view_count=888_888),
+        ]
+        page2 = [
+            video("old-date", 18, privacy="VIDEO_PRIVACY_PUBLIC", time_published_seconds=uploaded(18), view_count=777_777),
+            video("mid", 20, privacy="VIDEO_PRIVACY_PUBLIC", time_published_seconds=uploaded(20), view_count=5_000),
+            video("top", 20, privacy="VIDEO_PRIVACY_PUBLIC", time_published_seconds=uploaded(20), view_count=25_000),
+        ]
+        with (
+            patch("src.video_scan_dates.scan_today", return_value=TODAY),
+            patch("src.audio_video_scan.list_videos_module.list_all_videos", side_effect=[(page1, "p2"), (page2, None)]) as fetch,
+        ):
+            selected = _fetch_channel_videos("channel", scope="top_views", recent_limit=2, start_date="2026-10-20", date_type="published")
+        self.assertEqual([row.id for row in selected], ["top", "mid"])
+        self.assertTrue(all(call.kwargs.get("public_only") and call.kwargs["limit"] == 50 for call in fetch.call_args_list))
 
     def test_auto_registry_matches_every_supported_video_scope_without_date_filtering(self):
         rows = [video("old", 19, privacy="VIDEO_PRIVACY_PUBLIC"),

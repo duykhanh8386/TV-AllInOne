@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import pickle
 import re
@@ -78,6 +79,85 @@ class Video:
     # Read-only Studio UI evidence can resolve stale/incomplete API schedules.
     studio_schedule: dict = field(default_factory=dict)
     video_stream_url: str = ""
+    view_count: int = 0
+
+
+def _parse_view_count_value(raw: object) -> Optional[int]:
+    """Parse a non-negative integer view count from Studio numeric/text shapes."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return max(0, raw)
+    if isinstance(raw, float):
+        return max(0, int(raw)) if math.isfinite(raw) else None
+    if isinstance(raw, dict):
+        for key in ("value", "count", "simpleText"):
+            if key in raw:
+                parsed = _parse_view_count_value(raw.get(key))
+                if parsed is not None:
+                    return parsed
+        runs = raw.get("runs")
+        if isinstance(runs, list):
+            joined = "".join(
+                str(part.get("text") or "")
+                for part in runs
+                if isinstance(part, dict)
+            )
+            return _parse_view_count_value(joined)
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if re.fullmatch(r"\d+(?:[,\s\u00a0]+\d+)*", text):
+            digits = re.sub(r"[,\s\u00a0]+", "", text)
+            return max(0, int(digits))
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+        return max(0, int(parsed)) if math.isfinite(parsed) else None
+    return None
+
+
+def extract_video_view_count_optional(source: object) -> Optional[int]:
+    """Extract view count from a Video instance or Studio payload dict when present."""
+    if source is None:
+        return None
+    if isinstance(source, dict):
+        for key in ("view_count", "viewCount", "externalViewCount"):
+            if key in source:
+                parsed = _parse_view_count_value(source.get(key))
+                if parsed is not None:
+                    return parsed
+        for container_key in ("publicMetrics", "public_metrics", "privateMetrics", "metrics"):
+            container = source.get(container_key)
+            if isinstance(container, dict):
+                for key in ("viewCount", "externalViewCount", "views", "videoViewCount"):
+                    if key in container:
+                        parsed = _parse_view_count_value(container.get(key))
+                        if parsed is not None:
+                            return parsed
+        return None
+    for attr in ("view_count", "viewCount"):
+        raw = getattr(source, attr, None)
+        if raw is not None:
+            parsed = _parse_view_count_value(raw)
+            if parsed is not None:
+                return parsed
+    for attr in ("public_metrics", "publicMetrics"):
+        container = getattr(source, attr, None)
+        if isinstance(container, dict):
+            parsed = extract_video_view_count_optional({"publicMetrics": container})
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def extract_video_view_count(source: object) -> int:
+    """Return a video's non-negative integer view count (0 when unavailable)."""
+    parsed = extract_video_view_count_optional(source)
+    return parsed if parsed is not None else 0
 
 
 class AuthSignal(Enum):

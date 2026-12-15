@@ -9,6 +9,7 @@ from loguru import logger
 from src.audio_recovery import get_audio_mutation_guard
 from src.audio_video_scan import (
     DEFAULT_RECENT_VIDEO_LIMIT,
+    LIMITED_VIDEO_SCAN_SCOPES,
     MAX_RECENT_VIDEO_LIMIT,
     VIDEO_SCAN_SCOPES,
     VIDEO_SCAN_SCOPE_LABELS,
@@ -289,7 +290,7 @@ def create_remove_audio_page():
             elif scan_state.get("channel_id"):
                 scope = scan_state.get("last_scan_scope") or "all"
                 scope_label = VIDEO_SCAN_SCOPE_LABELS.get(scope, "video")
-                if scope in {"recent", "draft"} and scan_state.get("last_scan_limit"):
+                if scope in LIMITED_VIDEO_SCAN_SCOPES and scan_state.get("last_scan_limit"):
                     scope_label = f"{scan_state['last_scan_limit']} {scope_label}"
                 ui.label(
                     f"Đã bắt {scan_state.get('matched', 0)}/{scan_state.get('total', 0)} "
@@ -420,7 +421,7 @@ def create_remove_audio_page():
                 toggle.props(remove="disable")
         number = ui_refs.get("recent_limit_input")
         if number:
-            enabled = not busy and scan_settings["scan_scope"] in {"draft", "recent"}
+            enabled = not busy and scan_settings["scan_scope"] in LIMITED_VIDEO_SCAN_SCOPES
             if enabled:
                 number.props(remove="disable")
             else:
@@ -498,7 +499,7 @@ def create_remove_audio_page():
             date_type = normalize_scan_date_type(scan_settings["scan_date_type"])
             recent_limit = scan_settings["recent_limit"]
             scan_label = VIDEO_SCAN_SCOPE_LABELS[scan_scope]
-            if scan_scope in {"recent", "draft"}:
+            if scan_scope in LIMITED_VIDEO_SCAN_SCOPES:
                 scan_label = f"{recent_limit} {scan_label}"
             if start_date:
                 scan_label += f", {scan_date_label(start_date, date_type=date_type)}"
@@ -529,7 +530,7 @@ def create_remove_audio_page():
                 matched=len(ordered_ids),
                 skipped=len(unreadable_ids),
                 last_scan_scope=scan_scope,
-                last_scan_limit=recent_limit if scan_scope in {"recent", "draft"} else None,
+                last_scan_limit=recent_limit if scan_scope in LIMITED_VIDEO_SCAN_SCOPES else None,
                 last_scan_start_date=start_date,
                 last_scan_date_type=date_type,
                 last_scan_end_date=scan_today().isoformat() if start_date else None,
@@ -849,7 +850,8 @@ def create_remove_audio_page():
                     on_change=on_recent_limit_change,
                 ).props("outlined").classes("w-44")
                 recent_limit_input.tooltip(
-                    "Áp dụng cho Bản nháp và Đăng gần nhất. Số video có audio lỗi có thể ít hơn số video đã quét."
+                    "Áp dụng cho Bản nháp, Đăng gần nhất và View cao nhất (chỉ tính video đang công khai). "
+                    "Số video có audio lỗi có thể ít hơn số video đã quét."
                 )
                 ui_refs["recent_limit_input"] = recent_limit_input
                 ui_refs["scan_start_date_input"] = create_scan_date_input(

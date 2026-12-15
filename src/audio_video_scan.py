@@ -2,6 +2,8 @@
 
 from src.audio_recovery import _is_currently_public_video, _is_currently_scheduled_video
 from src.module.list_videos_module import list_videos_module
+from src.module.model import extract_video_view_count
+from src.registry_lifecycle import timestamp as _timestamp
 from src.video_scan_dates import DEFAULT_SCAN_DATE_TYPE, scan_date_bounds, video_matches_scan_dates
 
 
@@ -13,14 +15,17 @@ VIDEO_SCAN_SCOPE_OPTIONS = {
     "scheduled": "Đã lên lịch",
     "draft": "Bản nháp",
     "recent": "Đăng gần nhất",
+    "top_views": "View cao nhất",
 }
 VIDEO_SCAN_SCOPES = set(VIDEO_SCAN_SCOPE_OPTIONS)
+LIMITED_VIDEO_SCAN_SCOPES = {"draft", "recent", "top_views"}
 VIDEO_SCAN_SCOPE_LABELS = {
     "all": "tất cả video",
     "public": "video công khai",
     "scheduled": "video đã lên lịch",
     "draft": "video bản nháp",
     "recent": "video đăng gần nhất",
+    "top_views": "video công khai có view cao nhất",
 }
 
 
@@ -32,6 +37,21 @@ def _normalize_recent_video_limit(value: object) -> int:
     return max(1, min(MAX_RECENT_VIDEO_LIMIT, parsed))
 
 
+def _sort_top_view_videos(videos: list, limit: int) -> list:
+    ranked = sorted(
+        enumerate(videos),
+        key=lambda pair: (
+            extract_video_view_count(pair[1]),
+            _timestamp(getattr(pair[1], "time_published_seconds", None))
+            or _timestamp(getattr(pair[1], "time_created_seconds", None))
+            or 0.0,
+            -pair[0],
+        ),
+        reverse=True,
+    )
+    return [video for _, video in ranked[:limit]]
+
+
 def _fetch_channel_videos(
     channel_id: str,
     *,
@@ -40,7 +60,7 @@ def _fetch_channel_videos(
     start_date: str = "",
     date_type: str = DEFAULT_SCAN_DATE_TYPE,
 ):
-    """Apply scope and upload dates before counting a recent/draft limit."""
+    """Apply scope and upload dates before counting a recent/draft/top-view limit."""
     normalized_scope = scope if scope in VIDEO_SCAN_SCOPES else "all"
     normalized_limit = _normalize_recent_video_limit(recent_limit)
     date_bounds = scan_date_bounds(start_date)
@@ -57,14 +77,14 @@ def _fetch_channel_videos(
             list_kwargs["draft_only"] = True
         elif normalized_scope == "scheduled":
             list_kwargs["scheduled_only"] = True
-        elif normalized_scope == "public":
+        elif normalized_scope in {"public", "top_views"}:
             list_kwargs["public_only"] = True
         page, next_token = list_videos_module.list_all_videos(channel_id, **list_kwargs)
         for video in page:
             if not video.id or video.id in seen_ids:
                 continue
             seen_ids.add(video.id)
-            if normalized_scope == "public" and not _is_currently_public_video(video):
+            if normalized_scope in {"public", "top_views"} and not _is_currently_public_video(video):
                 continue
             if normalized_scope == "scheduled" and not _is_currently_scheduled_video(video):
                 continue
@@ -74,6 +94,8 @@ def _fetch_channel_videos(
             if normalized_scope in {"recent", "draft"} and len(videos) >= normalized_limit:
                 return videos
         if not next_token:
+            if normalized_scope == "top_views":
+                return _sort_top_view_videos(videos, normalized_limit)
             return videos
         if next_token in seen_tokens:
             raise RuntimeError("YouTube trả về mã phân trang bị lặp; đã dừng quét để tránh treo.")

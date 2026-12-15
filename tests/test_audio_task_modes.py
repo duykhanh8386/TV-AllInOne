@@ -1627,17 +1627,19 @@ class AudioTaskModeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_remove_scan_applies_every_scope_to_the_ids_sent_for_audio_checks(self):
         videos = [
-            SimpleNamespace(id="public", privacy="VIDEO_PRIVACY_PUBLIC"),
-            SimpleNamespace(id="scheduled", privacy="VIDEO_PRIVACY_PRIVATE", scheduled_publishing_details={"time": "later"}),
-            SimpleNamespace(id="draft", privacy="VIDEO_PRIVACY_PRIVATE", draft_status="DRAFT"),
+            SimpleNamespace(id="public", privacy="VIDEO_PRIVACY_PUBLIC", view_count=120),
+            SimpleNamespace(id="public-hit", privacy="VIDEO_PRIVACY_PUBLIC", view_count=9_500),
+            SimpleNamespace(id="scheduled", privacy="VIDEO_PRIVACY_PRIVATE", scheduled_publishing_details={"time": "later"}, view_count=99_000),
+            SimpleNamespace(id="draft", privacy="VIDEO_PRIVACY_PRIVATE", draft_status="DRAFT", view_count=99_000),
             SimpleNamespace(id="private", privacy="VIDEO_PRIVACY_PRIVATE"),
         ]
         expected_by_scope = {
-            "all": ["public", "scheduled", "draft", "private"],
-            "public": ["public"],
+            "all": ["public", "public-hit", "scheduled", "draft", "private"],
+            "public": ["public", "public-hit"],
             "scheduled": ["scheduled"],
             "draft": ["draft"],
-            "recent": ["public", "scheduled"],
+            "recent": ["public", "public-hit"],
+            "top_views": ["public-hit", "public"],
         }
         for scope, expected in expected_by_scope.items():
             with self.subTest(scope=scope):
@@ -1647,10 +1649,10 @@ class AudioTaskModeTests(unittest.IsolatedAsyncioTestCase):
                 }
                 client = self.render(remove_only=True)
                 _, number = self.scan_scope_controls(client)
-                self.assertEqual(bool(number._props.get("disable")), scope not in {"draft", "recent"})
+                self.assertEqual(bool(number._props.get("disable")), scope not in {"draft", "recent", "top_views"})
                 with (
                     patch.object(remove_audio.list_videos_module, "list_all_videos", return_value=(
-                        [videos[2]] if scope == "draft" else videos, None,
+                        [videos[3]] if scope == "draft" else videos, None,
                     )) as fetch,
                     patch.object(remove_audio.update_audio_module, "get_terminal_audio_repair_targets", return_value={
                         video_id: [{"language": "en", "track_ids": ["failed-" + video_id]}]
@@ -1662,9 +1664,43 @@ class AudioTaskModeTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(scan.call_args.args[0], expected)
                 self.assertEqual(self.state.states["audio_remove"]["ids"], expected)
-                self.assertEqual(fetch.call_args.kwargs["limit"], 2 if scope in {"draft", "recent"} else 50)
+                expected_fetch_limit = 2 if scope in {"draft", "recent"} else 50
+                self.assertEqual(fetch.call_args.kwargs["limit"], expected_fetch_limit)
                 self.assertEqual(fetch.call_args.kwargs.get("draft_only", False), scope == "draft")
+                self.assertEqual(fetch.call_args.kwargs.get("public_only", False), scope in {"public", "top_views"})
                 self.assertEqual(self.state.states["audio_remove"]["scan_state"]["last_scan_scope"], scope)
+
+    async def test_failed_scan_top_views_enables_limit_and_ranks_public_videos_by_views(self):
+        videos = [
+            Video(id="public-low", channel_id=self.channel.id, title="Low", description="", thumbnail="", duration_ms=1000, privacy="VIDEO_PRIVACY_PUBLIC", view_count=50),
+            Video(id="public-mid", channel_id=self.channel.id, title="Mid", description="", thumbnail="", duration_ms=1000, privacy="VIDEO_PRIVACY_PUBLIC", view_count=3_200),
+            Video(id="public-top", channel_id=self.channel.id, title="Top", description="", thumbnail="", duration_ms=1000, privacy="VIDEO_PRIVACY_PUBLIC", view_count=41_000),
+            Video(id="scheduled-huge", channel_id=self.channel.id, title="Sched", description="", thumbnail="", duration_ms=1000, privacy="VIDEO_PRIVACY_PRIVATE", scheduled_publishing_details={"time": "later"}, view_count=999_999),
+        ]
+        saved_state = self.saved_add_state()
+        saved_state["video_source_state"].update(mode="failed", scan_scope="top_views", recent_limit=2)
+        self.state.states["audio_add"] = saved_state
+        client = self.render()
+        scope, number = self.scan_scope_controls(client)
+        self.assertEqual(scope.value, "top_views")
+        self.assertFalse(number._props.get("disable"))
+        with (
+            patch("src.audio_video_scan.list_videos_module.list_all_videos", return_value=(videos, None)) as fetch,
+            patch.object(audio.update_audio_module, "get_terminal_audio_repair_targets", return_value={
+                "public-mid": [{"language": "en", "track_ids": ["f-mid"]}],
+                "public-top": [{"language": "en", "track_ids": ["f-top"]}],
+            }) as scan,
+            client,
+        ):
+            await self.button_callback(client, "Quét ID audio cần xử lý")()
+
+        self.assertTrue(fetch.call_args.kwargs.get("public_only"))
+        self.assertEqual(scan.call_args.args[0], ["public-top", "public-mid"])
+        saved = self.state.states["audio_add"]["video_source_state"]
+        self.assertEqual(saved["last_scan_scope"], "top_views")
+        self.assertEqual(saved["last_scan_limit"], 2)
+        self.assertEqual([item["id"] for item in saved["failed_videos"]], ["public-top", "public-mid"])
+        self.assertEqual(saved["failed_videos"][0]["view_count"], 41_000)
 
     async def test_remove_scan_preferences_restore_and_clear_independently_of_add_tasks(self):
         self.state.states["audio_add"] = {"keep": "combined"}

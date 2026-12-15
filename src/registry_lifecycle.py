@@ -19,6 +19,29 @@ def timestamp(value):
         return None
 
 
+def non_negative_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value)) if math.isfinite(value) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = float(text.replace(",", ""))
+        except ValueError:
+            return None
+        return max(0, int(number)) if math.isfinite(number) else None
+    try:
+        number = float(value)
+        return max(0, int(number)) if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _video_metadata(state, channel_id, video_id):
     metadata = state.get("registry_metadata") or {}
     channel = metadata.get(channel_id) if isinstance(metadata, dict) else None
@@ -40,6 +63,18 @@ def registry_published_at(state, channel_id, video_id):
     entry = channel.get(video_id) if isinstance(channel, dict) else None
     entry = entry if isinstance(entry, dict) else {}
     return timestamp(metadata.get("published_at")) or timestamp(entry.get("published_at"))
+
+
+def registry_view_count(state, channel_id, video_id) -> int:
+    metadata = _video_metadata(state, channel_id, video_id)
+    channel = (state.get("entries") or {}).get(channel_id)
+    entry = channel.get(video_id) if isinstance(channel, dict) else None
+    entry = entry if isinstance(entry, dict) else {}
+    parsed = non_negative_int(metadata.get("view_count"))
+    if parsed is not None:
+        return parsed
+    fallback = non_negative_int(entry.get("view_count"))
+    return fallback if fallback is not None else 0
 
 
 def registry_expired(state, channel_id, video_id, now):
@@ -82,6 +117,12 @@ def sync_registry_metadata(state, now):
             else:
                 saved.pop("published_at", None)
                 saved.pop("expired_at", None)
+            raw_views = saved.get("view_count") if "view_count" in saved else entry.get("view_count")
+            parsed_views = non_negative_int(raw_views)
+            if parsed_views is not None:
+                saved["view_count"] = parsed_views
+            else:
+                saved.pop("view_count", None)
             metadata.setdefault(channel_id, {})[video_id] = saved
     changed = metadata != old or "registry_metadata" not in state
     state["registry_metadata"] = metadata
@@ -99,6 +140,50 @@ def newest_registry_video_ids(state, channel_id, entries):
         ),
         reverse=True,
     )
+
+
+def latest_public_registry_video_id(state, channel_id, entries) -> str | None:
+    """Return the single most recently published public video in ``entries``, if any."""
+    candidates = [
+        video_id
+        for video_id in reversed(list(entries))
+        if registry_published_at(state, channel_id, video_id) is not None
+    ]
+    if not candidates:
+        return None
+    return max(
+        candidates,
+        key=lambda video_id: (
+            registry_published_at(state, channel_id, video_id) or 0.0,
+            registry_view_count(state, channel_id, video_id),
+            registry_added_at(state, channel_id, video_id) or 0.0,
+        ),
+    )
+
+
+def prioritized_registry_video_ids(state, channel_id, entries, *, reference_entries=None):
+    """Order one channel: 1 newest public video first, then remaining videos by highest views."""
+    pool = (
+        reference_entries
+        if reference_entries is not None
+        else ((state.get("entries") or {}).get(channel_id) or entries)
+    )
+    latest_public_id = latest_public_registry_video_id(state, channel_id, pool)
+    ordered = []
+    if latest_public_id is not None and latest_public_id in entries:
+        ordered.append(latest_public_id)
+    remaining = sorted(
+        (video_id for video_id in reversed(list(entries)) if video_id != latest_public_id),
+        key=lambda video_id: (
+            registry_view_count(state, channel_id, video_id),
+            registry_published_at(state, channel_id, video_id)
+            or registry_added_at(state, channel_id, video_id)
+            or 0.0,
+        ),
+        reverse=True,
+    )
+    ordered.extend(remaining)
+    return ordered
 
 
 def registry_title(entry):

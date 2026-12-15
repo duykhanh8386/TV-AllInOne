@@ -6,7 +6,7 @@ import time
 from abc import ABC
 import requests
 from loguru import logger
-from src.module.model import ChannelInfo, Video, VideoType
+from src.module.model import ChannelInfo, Video, VideoType, extract_video_view_count
 from src.utils import get_channels_info
 from src.task_runtime import post_with_stop
 from src.youtube_auth import (
@@ -87,6 +87,7 @@ def studio_video_from_payload(video):
         time_published_seconds=video.get("timePublishedSeconds", ""),
         restriction_details=restriction_details(video), copyright_check_status=copyright_check_status(video),
         video_stream_url=str(video.get("videoStreamUrl") or ""),
+        view_count=extract_video_view_count(video),
     )
 
 
@@ -169,7 +170,7 @@ class IModule(ABC):
 
         res = response.json(); videos = []
         for item in res.get("videos", []):
-            video = Video(id=item["videoId"], title=item["title"], description=item["description"], channel_id=item["channelId"], duration_ms=item["videoDurationMs"], thumbnail=item["thumbnailDetails"]["thumbnails"][0]["url"])
+            video = Video(id=item["videoId"], title=item["title"], description=item["description"], channel_id=item["channelId"], duration_ms=item["videoDurationMs"], thumbnail=item["thumbnailDetails"]["thumbnails"][0]["url"], view_count=extract_video_view_count(item))
             videos.append(video)
         return videos
 

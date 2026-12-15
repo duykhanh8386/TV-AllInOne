@@ -992,6 +992,18 @@ class AutoRegistryUiTests(RegistryStorage, unittest.TestCase):
         self.assertEqual(len(channels.selected), 1)
         self.assertEqual(self.notify.call_args.kwargs["type"], "negative")
 
+    def test_video_table_includes_view_count_column_and_formatted_labels(self):
+        state = get_audio_recovery_state()
+        state["registry_metadata"]["channel-a"]["video-shared"]["view_count"] = 123456
+        self.manager.save_state("audio_recovery", state)
+        with self.client:
+            self.refresh()
+        videos = self.tables[1]
+        self.assertIn("view_count", [col["name"] for col in videos.columns])
+        row = next(item for item in videos.rows if item["id"] == "channel-a:video-shared")
+        self.assertEqual(row["view_count"], 123456)
+        self.assertEqual(row["view_count_label"], "123,456")
+
 
 if __name__ == "__main__":
     unittest.main()

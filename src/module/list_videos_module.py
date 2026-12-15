@@ -2,7 +2,7 @@
 import requests
 from loguru import logger
 from src.module.base import IModule, YouTubeRequestError, _response_json_or_error
-from src.module.model import Video, VideoType
+from src.module.model import Video, VideoType, extract_video_view_count
 from src.utils import get_channels_info
 from src.task_runtime import check_stopped, post_with_stop
 from src.youtube_auth import studio_authorization_header
@@ -166,6 +166,7 @@ class ListVideosModule(IModule):
                         time_published_seconds=item.get("timePublishedSeconds", ""),
                         restriction_details=restriction_details(item),
                         video_stream_url=str(item.get("videoStreamUrl") or ""),
+                        view_count=extract_video_view_count(item),
                     )
                 )
             except Exception as exc:
