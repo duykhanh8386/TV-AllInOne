@@ -20,7 +20,6 @@ from src.module.upload_video_module import (
     VideoProcessingState,
     _sanitize_title,
 )
-from src.muse_cookie_engine import MuseCookieAccountStore
 
 
 class MemoryStorage:
@@ -55,14 +54,29 @@ def _setup_mp3_folder(tmp_path: Path, filenames=("Bai Hat 01.mp3",)) -> Path:
     return mp3_dir
 
 
+def _setup_source_visual_folders(tmp_path: Path, *, num_effect_folders: int = 4) -> tuple[Path, list[str]]:
+    src_vids = tmp_path / "source_videos"
+    src_vids.mkdir(parents=True, exist_ok=True)
+    for name in ("bg_01.mp4", "bg_02.mp4"):
+        (src_vids / name).write_bytes(b"BG_MP4")
+    eff_folders: list[str] = []
+    for folder_idx in range(1, num_effect_folders + 1):
+        folder = tmp_path / f"effect_folder_{folder_idx}"
+        folder.mkdir(parents=True, exist_ok=True)
+        for item_idx in range(1, 3):
+            (folder / f"fx_{folder_idx}_{item_idx}.mov").write_bytes(b"MOV_FX")
+        eff_folders.append(str(folder))
+    return src_vids, eff_folders
+
+
 class AllInOnePipelineTests(unittest.TestCase):
     def test_full_add_audio_flow_and_auto_seo_reuses_thumb_without_redraw(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             storage = MemoryStorage()
-            muse_store = MuseCookieAccountStore(tmp_path / "muse.json")
             mp3_dir = _setup_mp3_folder(tmp_path, ("Calm River.mp3",))
-            events = {"ref_calls": 0, "gpt_calls": 0, "muse_calls": 0, "mux_kwargs": [], "seo_publishes": []}
+            src_vids, eff_folders = _setup_source_visual_folders(tmp_path, num_effect_folders=4)
+            events = {"ref_calls": 0, "gpt_calls": 0, "compose_calls": [], "mux_kwargs": [], "seo_publishes": []}
 
             class FakeRefBrowser:
                 def find(self, query, *, source_title="", duration_seconds=None, exclude_ids=()):
@@ -96,17 +110,16 @@ class AllInOnePipelineTests(unittest.TestCase):
                 def close(self):
                     pass
 
-            class FakeMuseGen:
-                def generate_video(self, image_path, output_path, prompt, **kwargs):
-                    events["muse_calls"] += 1
-                    self.assert_outer_stem = Path(image_path).stem
-                    out = Path(output_path)
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    out.write_bytes(b"FAKE_MUSE_MP4")
-                    return out
-
-                def close(self):
-                    pass
+            def fake_compose(**kwargs):
+                events["compose_calls"].append(kwargs)
+                out = Path(kwargs["output_path"])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"COMPOSED_MP4")
+                return {
+                    "video_path": str(out),
+                    "layout_mode": "split_center_top",
+                    "animation_mode": "char_spin_lr",
+                }
 
             class FakeThumbBrowser:
                 def publish(self, channel_id, video_id, thumb_path, reference, publish_at, **kwargs):
@@ -150,10 +163,9 @@ class AllInOnePipelineTests(unittest.TestCase):
 
             ctrl = AllInOnePipelineController(
                 storage=storage,
-                muse_store=muse_store,
                 reference_factory=FakeRefBrowser,
                 image_factory=FakeImageGen,
-                muse_factory=lambda headless: FakeMuseGen(),
+                compose_video_fn=fake_compose,
                 thumbnail_factory=FakeThumbBrowser,
                 upload_module=fake_upload,
                 audio_module=fake_audio,
@@ -171,6 +183,10 @@ class AllInOnePipelineTests(unittest.TestCase):
             ctrl.change_settings(
                 channel_id="UC_TEST_CHANNEL_00000001",
                 mp3_folder=str(mp3_dir),
+                source_video_folder=str(src_vids),
+                effect_folders=eff_folders,
+                overlay_title="Cứ Đi Rồi Sẽ Đến",
+                overlay_song_list="Bài 1\nBài 2",
                 flow_mode="add_audio_flow",
                 auto_seo_enabled=True,
                 start_date="2030-01-10",
@@ -184,25 +200,26 @@ class AllInOnePipelineTests(unittest.TestCase):
             self.assertEqual(item["status"], "successful")
             self.assertEqual(item["steps"]["find_seo"], "successful")
             self.assertEqual(item["steps"]["redraw_thumb"], "successful")
-            self.assertEqual(item["steps"]["muse_video"], "successful")
+            self.assertEqual(item["steps"]["compose_video"], "successful")
             self.assertEqual(item["steps"]["add_audio"], "successful")
             self.assertEqual(item["steps"]["add_description"], "successful")
             self.assertEqual(item["steps"]["auto_seo"], "successful")
             self.assertEqual(events["gpt_calls"], 1)
-            self.assertEqual(events["muse_calls"], 1)
+            self.assertEqual(len(events["compose_calls"]), 1)
+            self.assertEqual(len(events["compose_calls"][0]["effect_paths"]), 4)
+            self.assertEqual(len(item["selected_effects"]), 4)
             self.assertEqual(len(events["seo_publishes"]), 1)
             self.assertEqual(events["seo_publishes"][0]["thumb_path"], item["studio_thumbnail_path"])
             self.assertTrue(events["mux_kwargs"][0]["loop_transition"])
-            self.assertEqual(events["mux_kwargs"][0]["channel_name"], "My Sleep Channel")
+            self.assertNotIn("channel_name", events["mux_kwargs"][0])
             self.assertTrue((mp3_dir / "all_in_one_images" / PIPELINE_MANIFEST_NAME).is_file())
 
             # Resuming with storage reloaded does NOT redo completed stages
             ctrl2 = AllInOnePipelineController(
                 storage=storage,
-                muse_store=muse_store,
                 reference_factory=FakeRefBrowser,
                 image_factory=FakeImageGen,
-                muse_factory=lambda headless: FakeMuseGen(),
+                compose_video_fn=fake_compose,
                 thumbnail_factory=FakeThumbBrowser,
                 upload_module=fake_upload,
                 audio_module=fake_audio,
@@ -213,7 +230,7 @@ class AllInOnePipelineTests(unittest.TestCase):
             ctrl2.start("full", wait=True)
             self.assertEqual(events["ref_calls"], 1)
             self.assertEqual(events["gpt_calls"], 1)
-            self.assertEqual(events["muse_calls"], 1)
+            self.assertEqual(len(events["compose_calls"]), 1)
             self.assertEqual(len(events["seo_publishes"]), 1)
 
     def test_auto_seo_eligibility_matrix(self):
@@ -233,6 +250,7 @@ class AllInOnePipelineTests(unittest.TestCase):
                     tmp_path = Path(tmp)
                     storage = MemoryStorage()
                     mp3_dir = _setup_mp3_folder(tmp_path, ("Track One.mp3",))
+                    src_vids, _ = _setup_source_visual_folders(tmp_path, num_effect_folders=0)
                     seo_calls = []
 
                     class FakeAudio:
@@ -262,7 +280,6 @@ class AllInOnePipelineTests(unittest.TestCase):
 
                     ctrl = AllInOnePipelineController(
                         storage=storage,
-                        muse_store=MuseCookieAccountStore(tmp_path / "muse.json"),
                         reference_factory=lambda: types.SimpleNamespace(
                             find=lambda *a, **kw: {
                                 "video_id": "ref1",
@@ -277,14 +294,11 @@ class AllInOnePipelineTests(unittest.TestCase):
                             generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
                             close=lambda: None,
                         ),
-                        muse_factory=lambda h: types.SimpleNamespace(
-                            generate_video=lambda img, out, pr, **kw: (
-                                Path(out).parent.mkdir(parents=True, exist_ok=True),
-                                Path(out).write_bytes(b"V"),
-                                Path(out),
-                            )[2],
-                            close=lambda: None,
-                        ),
+                        compose_video_fn=lambda **kw: (
+                            Path(kw["output_path"]).parent.mkdir(parents=True, exist_ok=True),
+                            Path(kw["output_path"]).write_bytes(b"V"),
+                            {"video_path": str(kw["output_path"])},
+                        )[2],
                         thumbnail_factory=FakeThumb,
                         upload_module=fake_upload,
                         audio_module=FakeAudio(),
@@ -305,6 +319,7 @@ class AllInOnePipelineTests(unittest.TestCase):
                         ctrl.change_settings(
                             channel_id="UC_TEST_CHANNEL_00000001",
                             mp3_folder=str(mp3_dir),
+                            source_video_folder=str(src_vids),
                             flow_mode="add_audio_flow",
                             auto_seo_enabled=True,
                             start_date="2030-01-10",
@@ -329,11 +344,11 @@ class AllInOnePipelineTests(unittest.TestCase):
             tmp_path = Path(tmp)
             storage = MemoryStorage()
             mp3_dir = _setup_mp3_folder(tmp_path, ("Disabled SEO.mp3",))
+            src_vids, _ = _setup_source_visual_folders(tmp_path, num_effect_folders=0)
             seo_calls = []
 
             ctrl = AllInOnePipelineController(
                 storage=storage,
-                muse_store=MuseCookieAccountStore(tmp_path / "muse.json"),
                 reference_factory=lambda: types.SimpleNamespace(
                     find=lambda *a, **kw: {"video_id": "r1", "title": "T", "description": "D", "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg"},
                     close=lambda: None,
@@ -343,10 +358,11 @@ class AllInOnePipelineTests(unittest.TestCase):
                     generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
                     close=lambda: None,
                 ),
-                muse_factory=lambda h: types.SimpleNamespace(
-                    generate_video=lambda img, out, pr, **kw: (Path(out).parent.mkdir(parents=True, exist_ok=True), Path(out).write_bytes(b"V"), Path(out))[2],
-                    close=lambda: None,
-                ),
+                compose_video_fn=lambda **kw: (
+                    Path(kw["output_path"]).parent.mkdir(parents=True, exist_ok=True),
+                    Path(kw["output_path"]).write_bytes(b"V"),
+                    {"video_path": str(kw["output_path"])},
+                )[2],
                 thumbnail_factory=lambda: types.SimpleNamespace(publish=lambda *a, **kw: seo_calls.append(a)),
                 upload_module=types.SimpleNamespace(
                     upload=lambda **kw: {"frontend_upload_id": "f1", "scotty_resource_id": "s1"},
@@ -369,6 +385,7 @@ class AllInOnePipelineTests(unittest.TestCase):
             ctrl.change_settings(
                 channel_id="UC_TEST_CHANNEL_00000001",
                 mp3_folder=str(mp3_dir),
+                source_video_folder=str(src_vids),
                 flow_mode="add_audio_flow",
                 auto_seo_enabled=False,
             )
@@ -385,13 +402,13 @@ class AllInOnePipelineTests(unittest.TestCase):
             tmp_path = Path(tmp)
             storage = MemoryStorage()
             mp3_dir = _setup_mp3_folder(tmp_path, ("Delete Song.mp3",))
+            src_vids, _ = _setup_source_visual_folders(tmp_path, num_effect_folders=0)
             deleted = []
             seo_calls = []
             mux_calls = []
 
             ctrl = AllInOnePipelineController(
                 storage=storage,
-                muse_store=MuseCookieAccountStore(tmp_path / "muse.json"),
                 reference_factory=lambda: types.SimpleNamespace(
                     find=lambda *a, **kw: {"video_id": "r1", "title": "T", "description": "D", "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg"},
                     close=lambda: None,
@@ -401,10 +418,11 @@ class AllInOnePipelineTests(unittest.TestCase):
                     generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
                     close=lambda: None,
                 ),
-                muse_factory=lambda h: types.SimpleNamespace(
-                    generate_video=lambda img, out, pr, **kw: (Path(out).parent.mkdir(parents=True, exist_ok=True), Path(out).write_bytes(b"V"), Path(out))[2],
-                    close=lambda: None,
-                ),
+                compose_video_fn=lambda **kw: (
+                    Path(kw["output_path"]).parent.mkdir(parents=True, exist_ok=True),
+                    Path(kw["output_path"]).write_bytes(b"V"),
+                    {"video_path": str(kw["output_path"])},
+                )[2],
                 thumbnail_factory=lambda: types.SimpleNamespace(publish=lambda *a, **kw: seo_calls.append(a)),
                 upload_module=types.SimpleNamespace(
                     upload=lambda **kw: {"frontend_upload_id": "f1", "scotty_resource_id": "s1"},
@@ -427,6 +445,7 @@ class AllInOnePipelineTests(unittest.TestCase):
             ctrl.change_settings(
                 channel_id="UC_TEST_CHANNEL_00000001",
                 mp3_folder=str(mp3_dir),
+                source_video_folder=str(src_vids),
                 flow_mode="delete_back_flow",
                 auto_seo_enabled=True,
             )
@@ -454,6 +473,7 @@ class AllInOnePipelineTests(unittest.TestCase):
             storage = MemoryStorage()
             long_stem = "A" * 105 + " Long Tail"
             mp3_dir = _setup_mp3_folder(tmp_path, (f"{long_stem}.mp3",))
+            src_vids, _ = _setup_source_visual_folders(tmp_path, num_effect_folders=0)
             out_dir = tmp_path / "custom_out"
             events = {"ref_inits": 0, "published_titles": [], "recovery_calls": []}
 
@@ -485,21 +505,17 @@ class AllInOnePipelineTests(unittest.TestCase):
 
             ctrl = AllInOnePipelineController(
                 storage=storage,
-                muse_store=MuseCookieAccountStore(tmp_path / "muse.json"),
                 reference_factory=make_ref,
                 image_factory=lambda s: types.SimpleNamespace(
                     ensure_ready=lambda **kw: True,
                     generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
                     close=lambda: None,
                 ),
-                muse_factory=lambda h: types.SimpleNamespace(
-                    generate_video=lambda img, out, pr, **kw: (
-                        Path(out).parent.mkdir(parents=True, exist_ok=True),
-                        Path(out).write_bytes(b"V"),
-                        Path(out),
-                    )[2],
-                    close=lambda: None,
-                ),
+                compose_video_fn=lambda **kw: (
+                    Path(kw["output_path"]).parent.mkdir(parents=True, exist_ok=True),
+                    Path(kw["output_path"]).write_bytes(b"V"),
+                    {"video_path": str(kw["output_path"])},
+                )[2],
                 thumbnail_factory=FakeThumb,
                 upload_module=fake_upload,
                 audio_module=fake_audio,
@@ -522,6 +538,7 @@ class AllInOnePipelineTests(unittest.TestCase):
                 ctrl.change_settings(
                     channel_id="UC_TEST_CHANNEL_00000001",
                     mp3_folder=str(mp3_dir),
+                    source_video_folder=str(src_vids),
                     output_folder=str(out_dir),
                     flow_mode="add_audio_flow",
                     auto_seo_enabled=True,
@@ -556,6 +573,7 @@ class AllInOnePipelineTests(unittest.TestCase):
             tmp_path = Path(tmp)
             storage = MemoryStorage()
             mp3_dir = _setup_mp3_folder(tmp_path, ("Retry Song.mp3",))
+            src_vids, _ = _setup_source_visual_folders(tmp_path, num_effect_folders=0)
             call_log = []
             state = {"attempt": 0}
 
@@ -588,7 +606,6 @@ class AllInOnePipelineTests(unittest.TestCase):
 
             ctrl = AllInOnePipelineController(
                 storage=storage,
-                muse_store=MuseCookieAccountStore(tmp_path / "muse.json"),
                 reference_factory=lambda: types.SimpleNamespace(
                     find=lambda *a, **kw: {"video_id": "r1", "title": "T", "description": "D", "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg"},
                     close=lambda: None,
@@ -598,10 +615,11 @@ class AllInOnePipelineTests(unittest.TestCase):
                     generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
                     close=lambda: None,
                 ),
-                muse_factory=lambda h: types.SimpleNamespace(
-                    generate_video=lambda img, out, pr, **kw: (Path(out).parent.mkdir(parents=True, exist_ok=True), Path(out).write_bytes(b"V"), Path(out))[2],
-                    close=lambda: None,
-                ),
+                compose_video_fn=lambda **kw: (
+                    Path(kw["output_path"]).parent.mkdir(parents=True, exist_ok=True),
+                    Path(kw["output_path"]).write_bytes(b"V"),
+                    {"video_path": str(kw["output_path"])},
+                )[2],
                 thumbnail_factory=lambda: types.SimpleNamespace(publish=lambda *a, **kw: {"verified": True, "playlist_id": "PL1"}),
                 upload_module=fake_upload,
                 audio_module=SelectiveAudio(),
@@ -624,6 +642,7 @@ class AllInOnePipelineTests(unittest.TestCase):
                 ctrl.change_settings(
                     channel_id="UC_TEST_CHANNEL_00000001",
                     mp3_folder=str(mp3_dir),
+                    source_video_folder=str(src_vids),
                     flow_mode="add_audio_flow",
                     audio_languages="ja en",
                     auto_seo_enabled=False,
@@ -660,13 +679,13 @@ class AllInOnePipelineTests(unittest.TestCase):
             mp3_dir.mkdir()
             (mp3_dir / "Song A.mp3").write_bytes(b"MP3A")
             (mp3_dir / "Song B.mp3").write_bytes(b"MP3B")
+            src_vids, _ = _setup_source_visual_folders(tmp_path, num_effect_folders=0)
 
             for action_name in ("find_seo", "full"):
                 events = []
                 storage = MemoryStorage()
                 ctrl = AllInOnePipelineController(
                     storage=storage,
-                    muse_store=MuseCookieAccountStore(tmp_path / f"muse_{action_name}.json"),
                     reference_factory=lambda ev=events: types.SimpleNamespace(
                         find=lambda q, **kw: (
                             ev.append(("find", q)),
@@ -688,14 +707,11 @@ class AllInOnePipelineTests(unittest.TestCase):
                         )[2],
                         close=lambda: None,
                     ),
-                    muse_factory=lambda h: types.SimpleNamespace(
-                        generate_video=lambda img, out, pr, **kw: (
-                            Path(out).parent.mkdir(parents=True, exist_ok=True),
-                            Path(out).write_bytes(b"V"),
-                            Path(out),
-                        )[2],
-                        close=lambda: None,
-                    ),
+                    compose_video_fn=lambda **kw: (
+                        Path(kw["output_path"]).parent.mkdir(parents=True, exist_ok=True),
+                        Path(kw["output_path"]).write_bytes(b"V"),
+                        {"video_path": str(kw["output_path"])},
+                    )[2],
                     thumbnail_factory=lambda: types.SimpleNamespace(
                         publish=lambda *a, **kw: {"verified": True, "playlist_id": "PL1"}
                     ),
@@ -721,6 +737,7 @@ class AllInOnePipelineTests(unittest.TestCase):
                     ctrl.change_settings(
                         channel_id="UC_TEST_CHANNEL_00000001",
                         mp3_folder=str(mp3_dir),
+                        source_video_folder=str(src_vids),
                         flow_mode="add_audio_flow",
                         audio_languages="en",
                         auto_seo_enabled=False,
@@ -746,6 +763,67 @@ class AllInOnePipelineTests(unittest.TestCase):
                             ("ref_close", None),
                         ],
                     )
+
+    def test_changing_title_or_effects_invalidates_compose_signature_and_keeps_seo_thumb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = MemoryStorage()
+            mp3_dir = _setup_mp3_folder(tmp_path, ("Song Alpha.mp3",))
+            src_vids, eff_folders = _setup_source_visual_folders(tmp_path, num_effect_folders=4)
+            events = {"ref": 0, "gpt": 0, "compose": []}
+
+            def fake_compose(**kw):
+                events["compose"].append(kw)
+                out = Path(kw["output_path"])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"COMPOSED")
+                return {"video_path": str(out), "layout_mode": "left_showcase", "animation_mode": "wave"}
+
+            ctrl = AllInOnePipelineController(
+                storage=storage,
+                reference_factory=lambda: types.SimpleNamespace(
+                    find=lambda *a, **kw: (
+                        events.__setitem__("ref", events["ref"] + 1),
+                        {"video_id": "r1", "title": "T", "description": "D", "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg"},
+                    )[1],
+                    close=lambda: None,
+                ),
+                image_factory=lambda s: types.SimpleNamespace(
+                    ensure_ready=lambda **kw: True,
+                    generate=lambda *a, **kw: (
+                        events.__setitem__("gpt", events["gpt"] + 1),
+                        (tmp_path / "g.png").write_bytes(b"I"),
+                        str(tmp_path / "g.png"),
+                    )[2],
+                    close=lambda: None,
+                ),
+                compose_video_fn=fake_compose,
+                duration_probe=lambda p: 120.0,
+                download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"R"), dst)[1],
+                normalize_thumb_fn=lambda s, d: (Path(d).write_bytes(b"J"), d)[1],
+                jpg_to_png_fn=lambda s, d: (Path(d).write_bytes(b"P"), d)[1],
+            )
+            ctrl.change_settings(
+                mp3_folder=str(mp3_dir),
+                source_video_folder=str(src_vids),
+                effect_folders=eff_folders,
+                overlay_title="Title V1",
+                overlay_song_list="Song 1\nSong 2",
+            )
+            ctrl.scan_mp3_folder()
+            ctrl.start("find_seo", wait=True)
+            ctrl.start("redraw_thumb", wait=True)
+            ctrl.start("compose_video", wait=True)
+            self.assertEqual(len(events["compose"]), 1)
+            self.assertEqual(len(events["compose"][0]["effect_paths"]), 4)
+
+            # Updating Title invalidates compose_signature and re-composes without redoing SEO or ChatGPT
+            ctrl.change_settings(overlay_title="Title V2")
+            ctrl.start("compose_video", wait=True)
+            self.assertEqual(events["ref"], 1)
+            self.assertEqual(events["gpt"], 1)
+            self.assertEqual(len(events["compose"]), 2)
+            self.assertEqual(events["compose"][1]["overlay_title"], "Title V2")
 
 
 if __name__ == "__main__":

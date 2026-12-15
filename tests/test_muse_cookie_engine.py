@@ -475,11 +475,13 @@ class MuseCookieEngineTests(unittest.TestCase):
             candidates = gen._candidate_accounts()
             self.assertEqual([a.name for a in candidates], ["A1", "T1"])
 
-    def test_all_in_one_ui_muse_parity_controls(self):
+    def test_all_in_one_ui_replaced_muse_with_local_video_and_effects(self):
         ui_text = Path("web/components/all_in_one.py").read_text(encoding="utf-8")
-        self.assertIn('controls["muse_cookie_input"] = ui.textarea(', ui_text)
-        self.assertIn('controller.snapshot()["settings"].get("muse_headless", True)', ui_text)
-        self.assertIn("classify_muse_check_status(ok, msg)", ui_text)
+        self.assertNotIn("muse_cookie_input", ui_text)
+        self.assertNotIn("muse_headless", ui_text)
+        self.assertIn("source_video_folder", ui_text)
+        self.assertIn("effect_folders", ui_text)
+        self.assertIn("overlay_song_list", ui_text)
 
     def test_create_driver_skips_mismatched_bundled_and_prefers_selenium_manager(self):
         with tempfile.TemporaryDirectory() as tmp:

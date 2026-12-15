@@ -58,7 +58,6 @@ class TvAllInOneIsolationTests(unittest.TestCase):
         from nicegui.page import page
 
         from src.all_in_one_pipeline import AllInOnePipelineController
-        from src.muse_cookie_engine import MuseCookieAccountStore
         from src.phoma_image_generator import IMAGE_MODELS
         import web.components.all_in_one as all_in_one_comp
 
@@ -74,10 +73,8 @@ class TvAllInOneIsolationTests(unittest.TestCase):
                 return self.data.get(key)
 
         with tempfile.TemporaryDirectory() as tmp:
-            controller = AllInOnePipelineController(
-                storage=MemoryStorage(),
-                muse_store=MuseCookieAccountStore(Path(tmp) / "muse.json"),
-            )
+            del tmp
+            controller = AllInOnePipelineController(storage=MemoryStorage())
             client = Client(page("/all-in-one"), request=None)
             self.addCleanup(client.delete)
             with (
@@ -92,6 +89,15 @@ class TvAllInOneIsolationTests(unittest.TestCase):
                 if isinstance(el, ui.select) and el._props.get("label") == "Model vẽ ảnh ChatGPT"
             )
             self.assertEqual(model_select.options, list(IMAGE_MODELS))
+            input_labels = {
+                el._props.get("label") for el in client.elements.values()
+                if hasattr(el, "_props") and el._props.get("label")
+            }
+            self.assertIn("Folder Video có sẵn (kho video nền random)", input_labels)
+            self.assertIn("Tên tiêu đề trên video", input_labels)
+            self.assertIn("Danh sách bài hát (mỗi dòng 1 bài — tự chia 1 hoặc 2 cột cân đối)", input_labels)
+            self.assertIn("Folder hiệu ứng 1", input_labels)
+            self.assertNotIn("Dán Cookie Muse AI (JSON / Netscape / Header)", input_labels)
             switch_texts = {
                 el.text for el in client.elements.values()
                 if isinstance(el, ui.switch)

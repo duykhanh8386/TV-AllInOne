@@ -1,10 +1,12 @@
-"""Unified MP3 -> YouTube SEO -> ChatGPT Thumb -> Muse AI Video -> Flow -> Auto SEO controller."""
+"""Unified MP3 -> YouTube SEO -> ChatGPT Thumb -> Local Visual Composer -> Flow -> Auto SEO controller."""
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
+import random
 import subprocess
 import tempfile
 import threading
@@ -31,14 +33,19 @@ from src.module.upload_video_module import (
     _sanitize_title,
     upload_video_module,
 )
-from src.muse_cookie_engine import (
-    DEFAULT_MUSE_PROMPT,
-    MuseCookieAccountStore,
-    MuseCookieVideoGenerator,
-)
 from src.music_assignment import build_balanced_music_plan
 from src.paths import get_data_dir
 from src.phoma_image_generator import PhomaImageGenerator
+from src.playlist_visual_composer import (
+    EFFECT_MEDIA_EXTENSIONS,
+    TEXT_ANIMATION_MODES,
+    TEXT_LAYOUT_MODES,
+    active_effect_folders,
+    compose_master_playlist_video,
+    list_folder_media,
+    normalize_effect_folders,
+    pick_least_used_file,
+)
 from src.publishing_browser import (
     ChatGPTSessionNeedsAction,
     StudioThumbnailBrowser,
@@ -85,14 +92,14 @@ COPYRIGHT_DELETE_READY_STATUSES = {
 }
 
 PIPELINE_ACTIONS = frozenset(
-    {"full", "find_seo", "redraw_thumb", "muse_video", "flow_upload", "auto_seo"}
+    {"full", "find_seo", "redraw_thumb", "compose_video", "muse_video", "flow_upload", "auto_seo"}
 )
 FLOW_MODES = frozenset({"add_audio_flow", "delete_back_flow"})
 
 STEP_KEYS = (
     "find_seo",
     "redraw_thumb",
-    "muse_video",
+    "compose_video",
     "merge",
     "upload",
     "wait",
@@ -117,6 +124,7 @@ def default_pipeline_settings() -> dict[str, Any]:
     return {
         "channel_id": "",
         "mp3_folder": "",
+        "source_video_folder": "",
         "image_folder": "",
         "video_folder": "",
         "output_folder": "",
@@ -128,11 +136,33 @@ def default_pipeline_settings() -> dict[str, Any]:
         "image_prompt": DEFAULT_IMAGE_PROMPT,
         "image_model": "gpt-image-2",
         "image_cleanup": False,
-        "muse_prompt": DEFAULT_MUSE_PROMPT,
-        "muse_headless": True,
+        "effect_folders": ["", "", "", ""],
+        "text_overlay_enabled": True,
+        "overlay_title": "",
+        "overlay_subtitle": "",
+        "overlay_song_list": "",
+        "auto_number_songs": True,
+        "text_layout_mode": "random",
+        "text_animation_mode": "random",
         "start_date": (datetime.now(VIETNAM_TIMEZONE).date() + timedelta(days=1)).isoformat(),
         "hour": "18:00",
     }
+
+
+def _compose_signature(settings: dict[str, Any]) -> str:
+    payload = {
+        "source_video_folder": normalize_path(str(settings.get("source_video_folder") or "")),
+        "effect_folders": active_effect_folders(settings.get("effect_folders")),
+        "text_overlay_enabled": bool(settings.get("text_overlay_enabled", True)),
+        "overlay_title": " ".join(str(settings.get("overlay_title") or "").split()),
+        "overlay_subtitle": " ".join(str(settings.get("overlay_subtitle") or "").split()),
+        "overlay_song_list": str(settings.get("overlay_song_list") or "").strip(),
+        "auto_number_songs": bool(settings.get("auto_number_songs", True)),
+        "text_layout_mode": str(settings.get("text_layout_mode") or "random"),
+        "text_animation_mode": str(settings.get("text_animation_mode") or "random"),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _new_item_steps() -> dict[str, str]:
@@ -217,7 +247,11 @@ def _build_item_record(
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     prev = copy.deepcopy(existing) if isinstance(existing, dict) else {}
-    steps = {**_new_item_steps(), **dict(prev.get("steps") or {})}
+    raw_steps = dict(prev.get("steps") or {})
+    if "compose_video" not in raw_steps and "muse_video" in raw_steps:
+        raw_steps["compose_video"] = raw_steps["muse_video"]
+    raw_steps.pop("muse_video", None)
+    steps = {**_new_item_steps(), **raw_steps}
     for k, v in list(steps.items()):
         if v == "processing":
             steps[k] = "pending"
@@ -235,6 +269,11 @@ def _build_item_record(
         "image_path": str(prev.get("image_path") or ""),
         "studio_thumbnail_path": str(prev.get("studio_thumbnail_path") or ""),
         "video_path": str(prev.get("video_path") or ""),
+        "source_video_path": str(prev.get("source_video_path") or ""),
+        "selected_effects": list(prev.get("selected_effects") or []),
+        "chosen_layout": str(prev.get("chosen_layout") or ""),
+        "chosen_animation": str(prev.get("chosen_animation") or ""),
+        "compose_signature": str(prev.get("compose_signature") or ""),
         "output_path": str(prev.get("output_path") or ""),
         "audio_path": str(prev.get("audio_path") or ""),
         "frontend_upload_id": str(prev.get("frontend_upload_id") or ""),
@@ -396,16 +435,17 @@ def _default_add_audio_description(
 
 
 class AllInOnePipelineController:
-    """Orchestrate MP3 -> SEO -> ChatGPT Thumb -> Muse AI -> Flow -> Auto SEO."""
+    """Orchestrate MP3 -> SEO -> ChatGPT Thumb -> Local Visual Composer -> Flow -> Auto SEO."""
 
     def __init__(
         self,
         *,
         storage=None,
-        muse_store: MuseCookieAccountStore | None = None,
+        muse_store: Any = None,
         reference_factory=None,
         image_factory=None,
         muse_factory=None,
+        compose_video_fn=None,
         thumbnail_factory=None,
         upload_module=None,
         audio_module=None,
@@ -425,13 +465,12 @@ class AllInOnePipelineController:
         copyright_poll_interval: float = 5.0,
         copyright_timeout: float = 1800.0,
     ) -> None:
+        del muse_factory
         self.storage = storage or state_manager
-        self.muse_store = muse_store or MuseCookieAccountStore()
+        self.muse_store = muse_store
         self.reference_factory = reference_factory or YouTubeReferenceBrowser
         self.image_factory = image_factory or PhomaImageGenerator
-        self.muse_factory = muse_factory or (
-            lambda headless: MuseCookieVideoGenerator(self.muse_store, headless=headless)
-        )
+        self.compose_video_fn = compose_video_fn or compose_master_playlist_video
         self.thumbnail_factory = thumbnail_factory or StudioThumbnailBrowser
         self.upload_module = upload_module or upload_video_module
         self.audio_module = audio_module or update_audio_module
@@ -453,9 +492,21 @@ class AllInOnePipelineController:
 
         self.lock = threading.RLock()
         saved = self.storage.load_state(STATE_KEY) or {}
-        self.settings = {**default_pipeline_settings(), **dict(saved.get("settings") or {})}
+        defaults = default_pipeline_settings()
+        valid_keys = set(defaults)
+        filtered_saved = {
+            k: v for k, v in dict(saved.get("settings") or {}).items() if k in valid_keys
+        }
+        self.settings = {**defaults, **filtered_saved}
         if self.settings.get("flow_mode") not in FLOW_MODES:
             self.settings["flow_mode"] = "add_audio_flow"
+        self.settings["effect_folders"] = normalize_effect_folders(
+            self.settings.get("effect_folders"), min_slots=4
+        )
+        if self.settings.get("text_layout_mode") not in TEXT_LAYOUT_MODES:
+            self.settings["text_layout_mode"] = "random"
+        if self.settings.get("text_animation_mode") not in TEXT_ANIMATION_MODES:
+            self.settings["text_animation_mode"] = "random"
         self.items: list[dict[str, Any]] = [
             _build_item_record(Path(it["mp3_path"]), it)
             for it in (saved.get("items") or [])
@@ -463,7 +514,10 @@ class AllInOnePipelineController:
         ]
         self.occupied: dict[str, list[int]] = dict(saved.get("occupied") or {})
         self.logs: list[dict[str, str]] = []
-        self.message = str(saved.get("message") or "Chọn kênh, nạp Folder MP3 và cấu hình Muse AI.")
+        self.message = str(
+            saved.get("message")
+            or "Chọn kênh, nạp Folder MP3, Folder Video có sẵn và cấu hình chữ / hiệu ứng."
+        )
         self.busy = False
         self.revision = 0
         self.run = None
@@ -565,7 +619,16 @@ class AllInOnePipelineController:
                 raise ValueError(f"Cấu hình không hợp lệ: {sorted(unknown)}")
             if "flow_mode" in changes and changes["flow_mode"] not in FLOW_MODES:
                 raise ValueError("Chế độ quy trình phải là add_audio_flow hoặc delete_back_flow.")
-            self.settings.update(changes)
+            if "text_layout_mode" in changes and changes["text_layout_mode"] not in TEXT_LAYOUT_MODES:
+                raise ValueError("Kiểu bố cục chữ không hợp lệ.")
+            if "text_animation_mode" in changes and changes["text_animation_mode"] not in TEXT_ANIMATION_MODES:
+                raise ValueError("Kiểu hiệu ứng chữ không hợp lệ.")
+            updated = dict(changes)
+            if "effect_folders" in updated:
+                updated["effect_folders"] = normalize_effect_folders(
+                    updated["effect_folders"], min_slots=1
+                )
+            self.settings.update(updated)
             self.revision += 1
             self._save()
 
@@ -644,7 +707,12 @@ class AllInOnePipelineController:
                     rec["steps"]["redraw_thumb"] = "successful"
                 if not rec["video_path"] and candidate_mp4.is_file():
                     rec["video_path"] = str(candidate_mp4)
-                    rec["steps"]["muse_video"] = "successful"
+                if (
+                    rec["video_path"]
+                    and Path(rec["video_path"]).is_file()
+                    and rec.get("compose_signature") == _compose_signature(self.settings)
+                ):
+                    rec["steps"]["compose_video"] = "successful"
                 scanned.append(rec)
 
             self.items = scanned
@@ -656,27 +724,28 @@ class AllInOnePipelineController:
     def start(self, action: str = "full", *, wait: bool = False) -> None:
         if action not in PIPELINE_ACTIONS:
             raise ValueError(f"Thao tác pipeline không hợp lệ: {action}")
+        normalized_action = "compose_video" if action == "muse_video" else action
         with self.lock:
             if self.busy:
                 raise ValueError("Pipeline đang chạy; bấm Dừng trước khi bắt đầu lượt mới.")
             selected = [it for it in self.items if it.get("selected")]
             if not selected:
                 raise ValueError("Chưa tích chọn bài hát nào trong danh sách.")
-            if action in {"full", "flow_upload", "auto_seo"}:
+            if normalized_action in {"full", "flow_upload", "auto_seo"}:
                 if not str(self.settings.get("channel_id") or "").strip():
                     raise ValueError("Chưa chọn kênh YouTube để xử lý.")
                 ch = self.channel_lookup(self.settings["channel_id"])
                 if not ch:
                     raise ValueError("Kênh đã chọn không tồn tại trong kho kênh. Hãy load lại kênh.")
 
-            run = create_run_context(f"all_in_one_{action}")
+            run = create_run_context(f"all_in_one_{normalized_action}")
             self.busy = True
             self.run = run
             self.revision += 1
             self.thread = threading.Thread(
                 target=self._worker,
-                args=(action, run),
-                name=f"tv-all-in-one-{action}",
+                args=(normalized_action, run),
+                name=f"tv-all-in-one-{normalized_action}",
                 daemon=True,
             )
             self.thread.start()
@@ -778,39 +847,107 @@ class AllInOnePipelineController:
             detail=f"Đã lưu ảnh mới: {png_out.name}",
         )
 
-    def _stage_muse_video(
+    def _stage_compose_video(
         self,
         item: dict[str, Any],
         settings: dict[str, Any],
-        muse_gen: Any,
         vid_dir: Path,
+        *,
+        rng: random.Random | None = None,
     ) -> None:
+        signature = _compose_signature(settings)
         existing_vid = Path(item.get("video_path") or "")
-        if item["steps"].get("muse_video") == "successful" and item.get("video_path") and existing_vid.is_file():
+        if (
+            item["steps"].get("compose_video") == "successful"
+            and item.get("video_path")
+            and existing_vid.is_file()
+            and item.get("compose_signature") == signature
+        ):
             return
-        img_path = Path(item.get("image_path") or "")
-        if not item.get("image_path") or not img_path.is_file():
-            raise ValueError("Chưa có ảnh mới (.png) trùng tên bài hát để Muse AI vẽ video.")
+
+        src_folder = normalize_path(str(settings.get("source_video_folder") or ""))
+        bg_candidates = list_folder_media(src_folder, VIDEO_EXTENSIONS)
+        if not src_folder or not Path(src_folder).is_dir() or not bg_candidates:
+            raise ValueError(
+                "Hãy chọn Folder Video có sẵn chứa ít nhất 1 file video nền (.mp4, .mov, ...)."
+            )
+
+        configured_effect_folders = active_effect_folders(settings.get("effect_folders"))
+        folder_candidates: list[tuple[str, list[Path]]] = []
+        for eff_folder in configured_effect_folders:
+            eff_dir = Path(eff_folder)
+            eff_files = list_folder_media(eff_folder, EFFECT_MEDIA_EXTENSIONS)
+            if not eff_dir.is_dir() or not eff_files:
+                raise ValueError(
+                    f"Folder hiệu ứng không hợp lệ hoặc không có file hiệu ứng (.mov/.png/.mp4): {eff_folder}"
+                )
+            folder_candidates.append((eff_folder, eff_files))
+
+        chooser = rng or random.Random()
+        with self.lock:
+            used_bg = [str(it.get("source_video_path") or "") for it in self.items if it.get("source_video_path")]
+            used_effs = [str(p) for it in self.items for p in (it.get("selected_effects") or []) if p]
+
+        chosen_bg = pick_least_used_file(bg_candidates, used_bg, chooser)
+        chosen_effects = [
+            pick_least_used_file(files, used_effs, chooser)
+            for _folder, files in folder_candidates
+        ]
+
+        dur = item.get("mp3_duration")
+        if not dur:
+            try:
+                dur = float(self.duration_probe(str(item["mp3_path"])) or 0.0)
+            except Exception:
+                dur = 0.0
 
         self._checkpoint_item(
             item,
             status="processing",
-            steps={"muse_video": "processing"},
-            detail=f"Đang gửi ảnh {img_path.name} sang Muse AI tạo video…",
+            steps={"compose_video": "processing"},
+            detail=f"Đang ghép video nền {chosen_bg.name} + {len(chosen_effects)} hiệu ứng + chữ…",
         )
         vid_dir.mkdir(parents=True, exist_ok=True)
         dest_mp4 = vid_dir / f"{item['stem']}.mp4"
-        out_video = muse_gen.generate_video(
-            img_path,
-            dest_mp4,
-            settings.get("muse_prompt") or DEFAULT_MUSE_PROMPT,
-            on_progress=lambda msg: self._push_log(f"Muse ({item['stem']}): {msg}"),
+        eff_names = ", ".join(p.name for p in chosen_effects) or "Không"
+        self._push_log(
+            f"Compose ({item['stem']}): Video nền={chosen_bg.name} | Hiệu ứng ({len(chosen_effects)})=[{eff_names}]"
         )
+        render_info = self.compose_video_fn(
+            source_video_path=str(chosen_bg),
+            output_path=str(dest_mp4),
+            effect_paths=[str(p) for p in chosen_effects],
+            text_overlay_enabled=bool(settings.get("text_overlay_enabled", True)),
+            overlay_title=str(settings.get("overlay_title") or ""),
+            overlay_subtitle=str(settings.get("overlay_subtitle") or ""),
+            overlay_song_list=str(settings.get("overlay_song_list") or ""),
+            auto_number_songs=bool(settings.get("auto_number_songs", True)),
+            text_layout_mode=str(settings.get("text_layout_mode") or "random"),
+            text_animation_mode=str(settings.get("text_animation_mode") or "random"),
+            target_duration=float(dur) if dur and float(dur) > 0 else None,
+            loop_transition=True,
+            rng=chooser,
+        )
+        if not isinstance(render_info, dict):
+            render_info = {"video_path": str(dest_mp4)}
+        out_path = str(render_info.get("video_path") or dest_mp4)
+        layout_used = str(render_info.get("layout_mode") or "")
+        anim_used = str(render_info.get("animation_mode") or "")
+        if layout_used or anim_used:
+            self._push_log(
+                f"Compose ({item['stem']}): Chữ layout={layout_used or 'none'} · hiệu ứng={anim_used or 'none'}"
+            )
         self._checkpoint_item(
             item,
-            video_path=str(out_video),
-            steps={"muse_video": "successful"},
-            detail=f"Đã tạo xong video Muse AI: {Path(out_video).name}",
+            mp3_duration=dur or item.get("mp3_duration"),
+            video_path=out_path,
+            source_video_path=str(chosen_bg),
+            selected_effects=[str(p) for p in chosen_effects],
+            chosen_layout=layout_used,
+            chosen_animation=anim_used,
+            compose_signature=signature,
+            steps={"compose_video": "successful", "merge": "pending"},
+            detail=f"Đã ghép xong video nền + {len(chosen_effects)} hiệu ứng: {Path(out_path).name}",
         )
 
     def _validate_matched_pair(self, item: dict[str, Any], match_by_name: bool) -> None:
@@ -974,12 +1111,20 @@ class AllInOnePipelineController:
         stem = item["stem"]
         video_src = Path(item.get("video_path") or "")
         if not item.get("video_path") or not video_src.is_file():
-            raise ValueError("Chưa có video Muse AI (.mp4) để chạy quy trình.")
+            raise ValueError("Chưa có video nền đã ghép hiệu ứng (.mp4) để chạy quy trình. Hãy chạy bước 3 trước.")
         self._validate_matched_pair(item, match_by_name)
 
         out_dir.mkdir(parents=True, exist_ok=True)
         overlay_png = getattr(channel, "overlay_png", "") or ""
-        channel_name = getattr(channel, "name", "") or ""
+        has_custom_visuals = bool(item.get("selected_effects")) or bool(item.get("chosen_layout")) or (
+            bool(settings.get("text_overlay_enabled", True))
+            and bool(
+                str(settings.get("overlay_title") or "").strip()
+                or str(settings.get("overlay_subtitle") or "").strip()
+                or str(settings.get("overlay_song_list") or "").strip()
+            )
+        )
+        channel_name = "" if has_custom_visuals else (getattr(channel, "name", "") or "")
 
         # Step: Merge (Shift+D Cross Dissolve without black start/end fades, name watermark if overlay unset)
         if item["steps"].get("merge") != "successful" or not item.get("output_path") or not Path(item["output_path"]).is_file():
@@ -1274,7 +1419,6 @@ class AllInOnePipelineController:
     def _worker(self, action: str, run) -> None:
         ref_browser = None
         image_gen = None
-        muse_gen = None
         thumb_browser = None
         try:
             with bind_run_context(run):
@@ -1289,15 +1433,12 @@ class AllInOnePipelineController:
                     for it in selected
                 )
                 needs_img = action in {"full", "redraw_thumb"}
-                needs_muse = action in {"full", "muse_video"}
                 needs_seo = action in {"full", "auto_seo"} and settings["flow_mode"] == "add_audio_flow" and settings.get("auto_seo_enabled", True)
 
                 if needs_ref:
                     ref_browser = self.reference_factory()
                 if needs_img:
                     image_gen = self.image_factory("")
-                if needs_muse:
-                    muse_gen = self.muse_factory(bool(settings.get("muse_headless", True)))
                 if needs_seo:
                     thumb_browser = self.thumbnail_factory()
 
@@ -1316,13 +1457,13 @@ class AllInOnePipelineController:
                                         pass
                         if action in {"full", "redraw_thumb"}:
                             self._stage_redraw_thumb(item, settings, image_gen, img_dir)
-                        if action in {"full", "muse_video"}:
-                            self._stage_muse_video(item, settings, muse_gen, vid_dir)
+                        if action in {"full", "compose_video"}:
+                            self._stage_compose_video(item, settings, vid_dir)
                         if action in {"full", "flow_upload"}:
                             self._stage_flow_and_upload(item, settings, out_dir)
                         if action in {"full", "auto_seo"} and action != "flow_upload":
                             self._stage_auto_seo(item, settings, thumb_browser)
-                        elif action in {"find_seo", "redraw_thumb", "muse_video", "flow_upload"}:
+                        elif action in {"find_seo", "redraw_thumb", "compose_video", "flow_upload"}:
                             # Mark ready/paused at stage boundary when running single stage
                             if item.get("status") == "processing":
                                 self._checkpoint_item(item, status="pending")
@@ -1344,7 +1485,7 @@ class AllInOnePipelineController:
             logger.exception("All-in-One worker aborted: {}", exc)
             self._progress(f"Pipeline tạm dừng: {exc}", level="error")
         finally:
-            for adapter in (ref_browser, image_gen, muse_gen):
+            for adapter in (ref_browser, image_gen):
                 if adapter is not None:
                     try:
                         adapter.close()

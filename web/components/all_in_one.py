@@ -1,4 +1,4 @@
-"""NiceGUI page for unified MP3 -> SEO -> ChatGPT Thumb -> Muse AI -> Flow -> Auto SEO."""
+"""NiceGUI page for unified MP3 -> SEO -> ChatGPT Thumb -> Local Video + Effects -> Flow -> Auto SEO."""
 
 from __future__ import annotations
 
@@ -12,14 +12,16 @@ from src.all_in_one_pipeline import (
     STEP_LABELS,
     get_all_in_one_controller,
 )
-from src.muse_cookie_engine import (
-    MuseCookieAccountStore,
-    check_single_cookie_account,
-    classify_muse_check_status,
-)
 from src.phoma_image_generator import IMAGE_MODELS, PhomaImageGenerator, parse_access_token
-from src.utils import get_channels_info
-from web.components.common import create_channel_selection, select_directory, select_file
+from src.playlist_visual_composer import (
+    EFFECT_MEDIA_EXTENSIONS,
+    TEXT_ANIMATION_MODES,
+    TEXT_LAYOUT_MODES,
+    list_folder_media,
+    normalize_effect_folders,
+)
+from src.utils import VIDEO_EXTENSIONS, get_channels_info, normalize_path
+from web.components.common import create_channel_selection, select_directory
 from web.components.drawer import nav_state
 from web.theme import app_card, page_header, page_shell, section_header, workflow_steps
 
@@ -46,20 +48,33 @@ def _flow_summary_step(item: dict, flow_mode: str) -> str:
     return " | ".join(parts)
 
 
+def _folder_count_info(folder: str, extensions) -> tuple[str, str]:
+    clean = normalize_path(str(folder or ""))
+    if not clean:
+        return "Bỏ qua (trống)", "text-muted"
+    p = Path(clean)
+    if not p.is_dir():
+        return "Thư mục không tồn tại", "text-bad"
+    count = len(list_folder_media(clean, extensions))
+    if count == 0:
+        return "0 file hợp lệ", "text-warn"
+    return f"{count} file sẵn sàng", "text-ok"
+
+
 def create_all_in_one_page() -> None:
     controller = get_all_in_one_controller()
-    muse_store = controller.muse_store or MuseCookieAccountStore()
     client = context.client
     channels = get_channels_info() or []
 
     snap = controller.snapshot()
     settings = snap["settings"]
-    syncing = {"active": False, "revision": -1, "muse_busy": False, "gpt_busy": False}
+    syncing = {"active": False, "revision": -1, "gpt_busy": False}
     gpt_image_session = {"adapter": None, "status": "Chưa kiểm tra phiên ChatGPT."}
 
     fields: dict[str, object] = {}
     controls: dict[str, object] = {}
-    muse_list_container = None
+    effect_rows_state: dict[str, object] = {"signature": None}
+    effect_folders_container = None
     logs_container = None
     table = None
 
@@ -267,160 +282,67 @@ def create_all_in_one_page() -> None:
         except Exception as exc:
             ui.notify(str(exc), type="negative")
 
-    # --- Muse Cookie account actions ---
-    def render_muse_accounts() -> None:
-        if muse_list_container is None or getattr(muse_list_container, "is_deleted", False):
+    # --- Multi-folder random effect overlay handlers (TV Composer style) ---
+    def _update_effect_slot(index: int, new_value: str) -> None:
+        if syncing["active"]:
             return
-        accounts = muse_store.all()
-        muse_list_container.clear()
-        with muse_list_container:
-            if not accounts:
-                ui.label(
-                    "Chưa có tài khoản Cookie Muse AI nào. Dán cookie, chọn file hoặc nhập từ Visual Loop Studio."
-                ).classes("text-body-s text-muted italic")
-                return
-            for acc in accounts:
-                with ui.row().classes(
-                    "w-full items-center justify-between gap-2 px-3 py-2 rounded-lg border border-line bg-surface-muted"
-                ):
-                    with ui.row().classes("items-center gap-2 min-w-0 flex-1"):
-                        ui.switch(
-                            value=acc.enabled,
-                            on_change=lambda e, aid=acc.account_id: (
-                                muse_store.set_enabled(aid, bool(e.value)),
-                                render_muse_accounts(),
-                            ),
-                        ).props("dense")
-                        with ui.column().classes("gap-0 min-w-0"):
-                            ui.label(
-                                f"{acc.name}" + (f" · {acc.email}" if acc.email else "")
-                            ).classes("text-label-m font-semibold text-ink truncate")
-                            ui.label(
-                                f"{acc.status_display} · Đã tạo {acc.tasks_completed} video"
-                            ).classes("text-2xs text-muted truncate")
-                    with ui.row().classes("items-center gap-1 shrink-0"):
-                        ui.button(
-                            "Kiểm tra",
-                            icon="fact_check",
-                            on_click=lambda _=None, aid=acc.account_id: test_one_muse(aid),
-                        ).props("dense flat size=sm").classes("text-brand")
-                        ui.button(
-                            icon="delete_outline",
-                            on_click=lambda _=None, aid=acc.account_id: (
-                                muse_store.delete(aid),
-                                render_muse_accounts(),
-                            ),
-                        ).props("dense flat round size=sm color=negative")
+        current_folders = list(controller.snapshot()["settings"].get("effect_folders") or [])
+        while len(current_folders) <= index:
+            current_folders.append("")
+        current_folders[index] = str(new_value or "")
+        change("effect_folders", current_folders)
 
-    def add_muse_cookie_raw() -> None:
-        raw = str(controls["muse_cookie_input"].value or "").strip()
-        name = str(controls["muse_name_input"].value or "").strip()
-        if not raw:
-            ui.notify("Hãy dán chuỗi Cookie Muse AI (JSON / Netscape / Header).", type="warning")
-            return
-        try:
-            acc = muse_store.import_from_raw(raw, default_name=name)
-            controls["muse_cookie_input"].set_value("")
-            controls["muse_name_input"].set_value("")
-            render_muse_accounts()
-            ui.notify(f"Đã thêm tài khoản {acc.name}", type="positive")
-        except Exception as exc:
-            ui.notify(str(exc), type="negative")
+    def _pick_effect_folder(index: int) -> None:
+        current_folders = list(controller.snapshot()["settings"].get("effect_folders") or [])
+        initial = current_folders[index] if index < len(current_folders) else ""
+        chosen = select_directory(initial_dir=initial or None, title=f"Chọn Folder hiệu ứng {index + 1}")
+        if chosen:
+            _update_effect_slot(index, chosen)
 
-    def import_muse_from_file() -> None:
-        chosen = select_file(
-            title="Chọn file Cookie Muse AI (.json / .txt)",
-            filetypes=[("Cookie files", "*.json *.txt"), ("All files", "*.*")],
-        )
-        if not chosen:
+    def _add_effect_slot() -> None:
+        current_folders = list(controller.snapshot()["settings"].get("effect_folders") or [])
+        current_folders.append("")
+        change("effect_folders", current_folders)
+
+    def _remove_effect_slot(index: int) -> None:
+        current_folders = list(controller.snapshot()["settings"].get("effect_folders") or [])
+        if index >= len(current_folders):
             return
-        added = muse_store.import_from_files([chosen])
-        render_muse_accounts()
-        if added:
-            ui.notify(f"Đã nhập {len(added)} tài khoản Cookie Muse AI.", type="positive")
+        if len(current_folders) > 1:
+            current_folders.pop(index)
         else:
-            ui.notify("Không đọc được cookie hợp lệ từ file đã chọn.", type="warning")
+            current_folders[0] = ""
+        change("effect_folders", current_folders)
 
-    def import_muse_from_folder() -> None:
-        chosen = select_directory(title="Chọn thư mục chứa nhiều file Cookie Muse AI")
-        if not chosen:
+    def render_effect_folders(cur_folders: list[str], *, busy: bool) -> None:
+        if effect_folders_container is None or getattr(effect_folders_container, "is_deleted", False):
             return
-        try:
-            added = muse_store.import_from_folder(chosen)
-            render_muse_accounts()
-            ui.notify(f"Đã nhập {len(added)} tài khoản Cookie Muse AI từ thư mục.", type="positive")
-        except Exception as exc:
-            ui.notify(str(exc), type="negative")
-
-    def import_muse_from_vls() -> None:
-        added = muse_store.import_from_visual_loop_studio()
-        render_muse_accounts()
-        if added:
-            ui.notify(
-                f"Đã nhập {len(added)} tài khoản Cookie Muse từ Visual Loop Studio.",
-                type="positive",
-            )
-        else:
-            ui.notify(
-                "Không có tài khoản mới nào để nhập từ Visual Loop Studio.",
-                type="info",
-            )
-
-    async def test_one_muse(account_id: str) -> None:
-        if syncing["muse_busy"]:
-            ui.notify("Đang kiểm tra tài khoản Muse khác…", type="info")
+        sig = (tuple(cur_folders), bool(busy))
+        if effect_rows_state["signature"] == sig:
             return
-        acc = muse_store.get(account_id)
-        if not acc:
-            return
-        syncing["muse_busy"] = True
-        try:
-            ui.notify(f"Đang kiểm tra {acc.name}…", type="info")
-            headless_mode = bool(controller.snapshot()["settings"].get("muse_headless", True))
-            ok, detected_email, msg = await asyncio.to_thread(
-                check_single_cookie_account,
-                acc,
-                headless=headless_mode,
-            )
-            new_status = classify_muse_check_status(ok, msg)
-            muse_store.update_status(
-                account_id,
-                new_status,
-                msg,
-                email=detected_email or None,
-            )
-            render_muse_accounts()
-            ui.notify(f"{acc.name}: {msg}", type="positive" if ok else "warning")
-        finally:
-            syncing["muse_busy"] = False
-
-    async def test_all_muse() -> None:
-        if syncing["muse_busy"]:
-            return
-        accounts = [a for a in muse_store.all() if a.enabled]
-        if not accounts:
-            ui.notify("Không có tài khoản Muse nào đang bật để kiểm tra.", type="warning")
-            return
-        syncing["muse_busy"] = True
-        try:
-            headless_mode = bool(controller.snapshot()["settings"].get("muse_headless", True))
-            for acc in accounts:
-                ok, detected_email, msg = await asyncio.to_thread(
-                    check_single_cookie_account,
-                    acc,
-                    headless=headless_mode,
-                )
-                new_status = classify_muse_check_status(ok, msg)
-                muse_store.update_status(
-                    acc.account_id,
-                    new_status,
-                    msg,
-                    email=detected_email or None,
-                )
-                render_muse_accounts()
-            ui.notify("Đã kiểm tra xong tất cả tài khoản Muse AI đang bật.", type="positive")
-        finally:
-            syncing["muse_busy"] = False
+        effect_rows_state["signature"] = sig
+        effect_folders_container.clear()
+        with effect_folders_container:
+            for idx, folder_path in enumerate(cur_folders):
+                count_text, count_tone = _folder_count_info(folder_path, EFFECT_MEDIA_EXTENSIONS)
+                with ui.row().classes("w-full items-center gap-2 no-wrap"):
+                    inp = ui.input(
+                        f"Folder hiệu ứng {idx + 1}",
+                        value=folder_path,
+                        on_change=lambda e, i=idx: _update_effect_slot(i, e.value),
+                    ).props("outlined dense clearable").classes("flex-1")
+                    inp.set_enabled(not busy)
+                    browse_btn = ui.button(
+                        icon="folder_open",
+                        on_click=lambda _=None, i=idx: _pick_effect_folder(i),
+                    ).props("flat round dense").tooltip(f"Chọn thư mục hiệu ứng {idx + 1}")
+                    browse_btn.set_enabled(not busy)
+                    ui.label(count_text).classes(f"text-2xs {count_tone} w-32 text-right shrink-0")
+                    rm_btn = ui.button(
+                        icon="delete_outline",
+                        on_click=lambda _=None, i=idx: _remove_effect_slot(i),
+                    ).props("flat round dense color=negative").tooltip("Xóa dòng hiệu ứng này")
+                    rm_btn.set_enabled(not busy)
 
     def select_rows(event) -> None:
         if syncing["active"]:
@@ -464,6 +386,7 @@ def create_all_in_one_page() -> None:
 
             for key in (
                 "mp3_folder",
+                "source_video_folder",
                 "image_folder",
                 "video_folder",
                 "output_folder",
@@ -473,13 +396,37 @@ def create_all_in_one_page() -> None:
                 "image_prompt",
                 "image_model",
                 "image_cleanup",
-                "muse_prompt",
-                "muse_headless",
+                "text_overlay_enabled",
+                "overlay_title",
+                "overlay_subtitle",
+                "overlay_song_list",
+                "auto_number_songs",
+                "text_layout_mode",
+                "text_animation_mode",
                 "start_date",
                 "hour",
             ):
                 if key in fields and getattr(fields[key], "value", None) != cur_settings.get(key):
                     fields[key].set_value(cur_settings.get(key))
+
+            if "source_video_count" in controls:
+                src_text, src_tone = _folder_count_info(
+                    cur_settings.get("source_video_folder", ""),
+                    VIDEO_EXTENSIONS,
+                )
+                lbl = controls["source_video_count"]
+                lbl.set_text(src_text)
+                lbl.classes(remove="text-muted text-bad text-warn text-ok")
+                lbl.classes(add=src_tone)
+
+            cur_folders = normalize_effect_folders(cur_settings.get("effect_folders"), min_slots=4)
+            render_effect_folders(cur_folders, busy=busy)
+            if "add_effect_btn" in controls:
+                controls["add_effect_btn"].set_enabled(not busy)
+
+            text_enabled = bool(cur_settings.get("text_overlay_enabled", True))
+            if "text_fields_box" in controls:
+                controls["text_fields_box"].set_visibility(text_enabled)
 
             is_add_audio = cur_settings.get("flow_mode") == "add_audio_flow"
             controls["auto_seo_row"].set_visibility(is_add_audio)
@@ -490,7 +437,7 @@ def create_all_in_one_page() -> None:
             controls["delete_back_note"].set_visibility(not is_add_audio)
             controls["status_label"].set_text(current["message"])
 
-            for btn_key in ("scan_btn", "run_full", "run_seo", "run_thumb", "run_muse", "run_flow", "run_auto_seo", "reset_btn"):
+            for btn_key in ("scan_btn", "run_full", "run_seo", "run_thumb", "run_compose", "run_flow", "run_auto_seo", "reset_btn"):
                 if btn_key in controls:
                     controls[btn_key].set_enabled(not busy)
             controls["stop_btn"].set_enabled(busy)
@@ -500,6 +447,10 @@ def create_all_in_one_page() -> None:
             for idx, it in enumerate(current["items"], 1):
                 steps = it.get("steps") or {}
                 ref = it.get("reference") or {}
+                compose_text = _step_badge_text(steps.get("compose_video", "pending"))
+                if steps.get("compose_video") == "successful" and it.get("source_video_path"):
+                    eff_count = len(it.get("selected_effects") or [])
+                    compose_text = f"Xong ({eff_count} hiệu ứng)" if eff_count else "Xong"
                 rows.append(
                     {
                         "index": idx,
@@ -507,7 +458,7 @@ def create_all_in_one_page() -> None:
                         "seo_title": ref.get("title") or "—",
                         "seo_step": _step_badge_text(steps.get("find_seo", "pending")),
                         "thumb_step": _step_badge_text(steps.get("redraw_thumb", "pending")),
-                        "muse_step": _step_badge_text(steps.get("muse_video", "pending")),
+                        "compose_step": compose_text,
                         "flow_step": _flow_summary_step(it, cur_settings.get("flow_mode", "add_audio_flow")),
                         "auto_seo_step": _step_badge_text(steps.get("auto_seo", "pending")),
                         "video_id": it.get("video_id") or "—",
@@ -537,7 +488,7 @@ def create_all_in_one_page() -> None:
     with page_shell():
         with page_header(
             "Auto Pipeline (All-in-One)",
-            "Load kênh · MP3 → Tìm SEO YouTube → ChatGPT vẽ Thumb → Muse AI Video → Thêm Audio / Xóa Back (Shift+D, trùng tên) → Auto SEO",
+            "Load kênh · MP3 → Tìm SEO YouTube → ChatGPT vẽ Thumb → Video nền có sẵn + Hiệu ứng Random + Chữ chuyển động → Thêm Audio / Xóa Back (Shift+D) → Auto SEO",
             eyebrow="TV ALL-IN-ONE",
         ):
             pass
@@ -546,7 +497,7 @@ def create_all_in_one_page() -> None:
             [
                 {"title": "1. Load kênh & MP3", "state": "current"},
                 {"title": "2. Tìm SEO & Thumb GPT", "state": "pending"},
-                {"title": "3. Muse AI Video", "state": "pending"},
+                {"title": "3. Video nền + Hiệu ứng & Chữ", "state": "pending"},
                 {"title": "4. Flow (Shift+D) + Auto SEO", "state": "pending"},
             ]
         )
@@ -560,9 +511,12 @@ def create_all_in_one_page() -> None:
             can_change_selection=lambda: not controller.snapshot()["busy"],
         )
 
-        # 2. Thư mục đầu vào & xuất
+        # 2. Thư mục làm việc & Kho Video nền có sẵn
         with app_card():
-            with section_header("Thư mục làm việc", "Chỉ cần chọn Folder MP3; các thư mục ảnh/video/output tự tạo bên trong nếu để trống."):
+            with section_header(
+                "Thư mục làm việc & Kho Video có sẵn",
+                "Chọn Folder MP3 và Folder Video nền có sẵn (lấy random theo từng bài); các thư mục tạm tự tạo bên trong nếu để trống.",
+            ):
                 controls["scan_btn"] = ui.button(
                     "Quét Folder MP3", icon="refresh", on_click=scan_mp3
                 ).classes("app-button-primary")
@@ -580,8 +534,20 @@ def create_all_in_one_page() -> None:
                     ).props("flat round")
 
                 with ui.row().classes("w-full items-center gap-2"):
+                    fields["source_video_folder"] = ui.input(
+                        "Folder Video có sẵn (kho video nền random)",
+                        value=settings.get("source_video_folder", ""),
+                        on_change=lambda e: change("source_video_folder", e.value),
+                    ).props("outlined dense").classes("flex-1")
+                    ui.button(
+                        icon="folder_open",
+                        on_click=lambda: pick_folder("source_video_folder", "Chọn Folder Video nền có sẵn"),
+                    ).props("flat round")
+                    controls["source_video_count"] = ui.label("").classes("text-2xs text-muted shrink-0")
+
+                with ui.row().classes("w-full items-center gap-2"):
                     fields["image_folder"] = ui.input(
-                        "Folder Ảnh mới (tùy chọn — mặc định trong Folder MP3)",
+                        "Folder Ảnh Thumb mới (tùy chọn — mặc định trong Folder MP3)",
                         value=settings["image_folder"],
                         on_change=lambda e: change("image_folder", e.value),
                     ).props("outlined dense").classes("flex-1")
@@ -592,13 +558,13 @@ def create_all_in_one_page() -> None:
 
                 with ui.row().classes("w-full items-center gap-2"):
                     fields["video_folder"] = ui.input(
-                        "Folder Video Muse AI (tùy chọn)",
+                        "Folder lưu Video đã ghép hiệu ứng (tùy chọn)",
                         value=settings["video_folder"],
                         on_change=lambda e: change("video_folder", e.value),
                     ).props("outlined dense").classes("flex-1")
                     ui.button(
                         icon="folder_open",
-                        on_click=lambda: pick_folder("video_folder", "Chọn Folder lưu video Muse AI"),
+                        on_click=lambda: pick_folder("video_folder", "Chọn Folder lưu video đã ghép hiệu ứng"),
                     ).props("flat round")
 
                 with ui.row().classes("w-full items-center gap-2"):
@@ -664,7 +630,7 @@ def create_all_in_one_page() -> None:
                         on_change=lambda e: change("hour", e.value),
                     ).props("outlined dense").classes("w-36")
 
-        # 4. ChatGPT & Muse AI song song trên 2 thẻ
+        # 4. ChatGPT vẽ Thumb & Setup Chữ + Hiệu ứng song song trên 2 thẻ
         with ui.grid(columns=2).classes("w-full gap-4"):
             with app_card():
                 with section_header("ChatGPT vẽ thumbnail", "Tạo ảnh bằng backend phoma ngay trong quy trình All-in-One."):
@@ -737,36 +703,81 @@ def create_all_in_one_page() -> None:
                 ).props("outlined rows=3").classes("w-full")
 
             with app_card():
-                with section_header("Muse AI (Chỉ dùng Cookie — tự đổi acc khi hết quota)", "Dùng ảnh mới theo đúng tên MP3 để vẽ video nền."):
-                    ui.button("Nhập từ Visual Loop Studio", icon="download", on_click=import_muse_from_vls).props("dense flat").classes("text-brand")
+                with section_header(
+                    "Setup Chữ & Hiệu ứng chuyển động",
+                    "Tự động random vị trí cân đối, cỡ chữ vừa khung và nhiều hiệu ứng chuyển động đẹp mắt.",
+                ):
+                    fields["text_overlay_enabled"] = ui.switch(
+                        "Chèn chữ lên video",
+                        value=bool(settings.get("text_overlay_enabled", True)),
+                        on_change=lambda e: change("text_overlay_enabled", bool(e.value)),
+                    )
 
-                with ui.row().classes("w-full gap-2 mb-2"):
-                    controls["muse_name_input"] = ui.input("Tên gợi nhớ (tùy chọn)").props("outlined dense").classes("w-44")
-                    controls["muse_cookie_input"] = ui.textarea(
-                        "Dán Cookie Muse AI (JSON / Netscape / Header)"
-                    ).props("outlined dense rows=2").classes("flex-1")
-                    ui.button("Thêm", icon="add", on_click=add_muse_cookie_raw).classes("app-button-primary")
+                with ui.column().classes("w-full gap-2") as text_fields_box:
+                    controls["text_fields_box"] = text_fields_box
+                    with ui.row().classes("w-full gap-2"):
+                        fields["overlay_title"] = ui.input(
+                            "Tên tiêu đề trên video",
+                            value=settings.get("overlay_title", ""),
+                            on_change=lambda e: change("overlay_title", e.value),
+                        ).props("outlined dense clearable placeholder='Ví dụ: Cứ Đi Rồi Sẽ Đến / Romantic Hits'").classes("flex-1")
+                        fields["overlay_subtitle"] = ui.input(
+                            "Dòng phụ phía trên (tùy chọn)",
+                            value=settings.get("overlay_subtitle", ""),
+                            on_change=lambda e: change("overlay_subtitle", e.value),
+                        ).props("outlined dense clearable placeholder='PLAYLIST'").classes("w-48")
 
-                with ui.row().classes("w-full gap-2 mb-3 flex-wrap"):
-                    ui.button("Nhập từ file", icon="upload_file", on_click=import_muse_from_file).props("outline dense")
-                    ui.button("Nhập cả thư mục", icon="folder_zip", on_click=import_muse_from_folder).props("outline dense")
-                    ui.button("Kiểm tra tất cả", icon="fact_check", on_click=test_all_muse).props("outline dense")
+                    fields["overlay_song_list"] = ui.textarea(
+                        "Danh sách bài hát (mỗi dòng 1 bài — tự chia 1 hoặc 2 cột cân đối)",
+                        value=settings.get("overlay_song_list", ""),
+                        on_change=lambda e: change("overlay_song_list", e.value),
+                    ).props("outlined rows=6").classes("w-full")
 
-                muse_list_container = ui.column().classes("w-full gap-2 max-h-48 overflow-y-auto mb-3")
-                render_muse_accounts()
+                    layout_val = (
+                        settings.get("text_layout_mode")
+                        if settings.get("text_layout_mode") in TEXT_LAYOUT_MODES
+                        else "random"
+                    )
+                    anim_val = (
+                        settings.get("text_animation_mode")
+                        if settings.get("text_animation_mode") in TEXT_ANIMATION_MODES
+                        else "random"
+                    )
+                    with ui.grid(columns=2).classes("w-full gap-2"):
+                        fields["text_layout_mode"] = ui.select(
+                            TEXT_LAYOUT_MODES,
+                            label="Vị trí đặt & cỡ chữ",
+                            value=layout_val,
+                            on_change=lambda e: change("text_layout_mode", e.value),
+                        ).props("outlined dense")
+                        fields["text_animation_mode"] = ui.select(
+                            TEXT_ANIMATION_MODES,
+                            label="Hiệu ứng chữ chuyển động",
+                            value=anim_val,
+                            on_change=lambda e: change("text_animation_mode", e.value),
+                        ).props("outlined dense")
 
-                fields["muse_prompt"] = ui.textarea(
-                    "Prompt Muse AI vẽ video",
-                    value=settings["muse_prompt"],
-                    on_change=lambda e: change("muse_prompt", e.value),
-                ).props("outlined rows=3").classes("w-full mb-2")
-                fields["muse_headless"] = ui.switch(
-                    "Chạy ẩn Chrome khi tạo video Muse AI (Headless)",
-                    value=settings["muse_headless"],
-                    on_change=lambda e: change("muse_headless", bool(e.value)),
-                )
+                    fields["auto_number_songs"] = ui.checkbox(
+                        "Tự đánh số 01, 02... nếu bài hát chưa có số thứ tự",
+                        value=bool(settings.get("auto_number_songs", True)),
+                        on_change=lambda e: change("auto_number_songs", bool(e.value)),
+                    )
 
-        # 5. Điều khiển & Bảng tiến độ
+        # 5. Folder chèn hiệu ứng Random nhiều lớp (kiểu TV Composer)
+        with app_card():
+            with section_header(
+                "Folder chèn hiệu ứng Random (nhiều lớp kiểu TV Composer)",
+                "Mỗi folder nhập vào sẽ tự động lấy random 1 file hiệu ứng để chồng lên video (vd: 4 folder → 4 hiệu ứng). Hỗ trợ .mov Alpha, .webm, .png, .gif, .mp4.",
+            ):
+                controls["add_effect_btn"] = ui.button(
+                    "Thêm folder hiệu ứng",
+                    icon="create_new_folder",
+                    on_click=_add_effect_slot,
+                ).props("outline dense")
+
+            effect_folders_container = ui.column().classes("w-full gap-2")
+
+        # 6. Điều khiển & Bảng tiến độ
         with app_card():
             with section_header("Điều khiển & Tiến độ từng bài nhạc", ""):
                 controls["status_label"] = ui.label(snap["message"]).classes("text-label-m text-info")
@@ -792,7 +803,7 @@ def create_all_in_one_page() -> None:
                 ui.separator().props("vertical").classes("h-6 mx-1")
                 controls["run_seo"] = ui.button("1. Tìm SEO", on_click=lambda: start_action("find_seo")).props("outline dense")
                 controls["run_thumb"] = ui.button("2. Vẽ Thumb", on_click=lambda: start_action("redraw_thumb")).props("outline dense")
-                controls["run_muse"] = ui.button("3. Muse Video", on_click=lambda: start_action("muse_video")).props("outline dense")
+                controls["run_compose"] = ui.button("3. Video & Hiệu ứng", on_click=lambda: start_action("compose_video")).props("outline dense")
                 controls["run_flow"] = ui.button("4. Chạy Flow", on_click=lambda: start_action("flow_upload")).props("outline dense")
                 controls["run_auto_seo"] = ui.button("5. Auto SEO", on_click=lambda: start_action("auto_seo")).props("outline dense")
 
@@ -802,7 +813,7 @@ def create_all_in_one_page() -> None:
                 {"name": "seo_title", "label": "Tiêu đề SEO tìm được", "field": "seo_title", "align": "left"},
                 {"name": "seo_step", "label": "Tìm SEO", "field": "seo_step", "align": "center"},
                 {"name": "thumb_step", "label": "Thumb GPT", "field": "thumb_step", "align": "center"},
-                {"name": "muse_step", "label": "Muse Video", "field": "muse_step", "align": "center"},
+                {"name": "compose_step", "label": "Video & Hiệu ứng", "field": "compose_step", "align": "center"},
                 {"name": "flow_step", "label": "Quy trình Flow", "field": "flow_step", "align": "left"},
                 {"name": "auto_seo_step", "label": "Auto SEO", "field": "auto_seo_step", "align": "center"},
                 {"name": "video_id", "label": "Video ID", "field": "video_id", "align": "left"},
