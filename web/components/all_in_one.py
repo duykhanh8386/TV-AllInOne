@@ -11,12 +11,12 @@ from src import gpt_service
 from src.all_in_one_pipeline import (
     STEP_LABELS,
     get_all_in_one_controller,
+    resolve_item_overlay_text,
+    summarize_resolved_overlay,
 )
 from src.phoma_image_generator import IMAGE_MODELS, PhomaImageGenerator, parse_access_token
 from src.playlist_visual_composer import (
     EFFECT_MEDIA_EXTENSIONS,
-    TEXT_ANIMATION_MODES,
-    TEXT_LAYOUT_MODES,
     list_folder_media,
     normalize_effect_folders,
 )
@@ -388,21 +388,14 @@ def create_all_in_one_page() -> None:
                 "mp3_folder",
                 "source_video_folder",
                 "image_folder",
-                "video_folder",
                 "output_folder",
                 "flow_mode",
                 "auto_seo_enabled",
                 "audio_languages",
                 "image_prompt",
+                "seo_prompt",
                 "image_model",
                 "image_cleanup",
-                "text_overlay_enabled",
-                "overlay_title",
-                "overlay_subtitle",
-                "overlay_song_list",
-                "auto_number_songs",
-                "text_layout_mode",
-                "text_animation_mode",
                 "start_date",
                 "hour",
             ):
@@ -423,10 +416,6 @@ def create_all_in_one_page() -> None:
             render_effect_folders(cur_folders, busy=busy)
             if "add_effect_btn" in controls:
                 controls["add_effect_btn"].set_enabled(not busy)
-
-            text_enabled = bool(cur_settings.get("text_overlay_enabled", True))
-            if "text_fields_box" in controls:
-                controls["text_fields_box"].set_visibility(text_enabled)
 
             is_add_audio = cur_settings.get("flow_mode") == "add_audio_flow"
             controls["auto_seo_row"].set_visibility(is_add_audio)
@@ -451,13 +440,20 @@ def create_all_in_one_page() -> None:
                 if steps.get("compose_video") == "successful" and it.get("source_video_path"):
                     eff_count = len(it.get("selected_effects") or [])
                     compose_text = f"Xong ({eff_count} hiệu ứng)" if eff_count else "Xong"
+                overlay_text = it.get("overlay_summary") or ""
+                if not overlay_text and (it.get("scanned_thumb_text") or ref.get("title")):
+                    overlay_text = summarize_resolved_overlay(resolve_item_overlay_text(it))
+                if it.get("singer_cutout_path") and Path(it["singer_cutout_path"]).is_file():
+                    overlay_text = f"{overlay_text} · +Ca sĩ PNG" if overlay_text else "+Ca sĩ PNG"
+                gen_seo = it.get("generated_seo") if isinstance(it.get("generated_seo"), dict) else {}
                 rows.append(
                     {
                         "index": idx,
                         "stem": it["stem"],
-                        "seo_title": ref.get("title") or "—",
+                        "seo_title": gen_seo.get("title") or ref.get("title") or "—",
                         "seo_step": _step_badge_text(steps.get("find_seo", "pending")),
                         "thumb_step": _step_badge_text(steps.get("redraw_thumb", "pending")),
+                        "overlay_text": overlay_text or "—",
                         "compose_step": compose_text,
                         "flow_step": _flow_summary_step(it, cur_settings.get("flow_mode", "add_audio_flow")),
                         "auto_seo_step": _step_badge_text(steps.get("auto_seo", "pending")),
@@ -557,17 +553,6 @@ def create_all_in_one_page() -> None:
                     ).props("flat round")
 
                 with ui.row().classes("w-full items-center gap-2"):
-                    fields["video_folder"] = ui.input(
-                        "Folder lưu Video đã ghép hiệu ứng (tùy chọn)",
-                        value=settings["video_folder"],
-                        on_change=lambda e: change("video_folder", e.value),
-                    ).props("outlined dense").classes("flex-1")
-                    ui.button(
-                        icon="folder_open",
-                        on_click=lambda: pick_folder("video_folder", "Chọn Folder lưu video đã ghép hiệu ứng"),
-                    ).props("flat round")
-
-                with ui.row().classes("w-full items-center gap-2"):
                     fields["output_folder"] = ui.input(
                         "Folder Output cuối (tùy chọn)",
                         value=settings["output_folder"],
@@ -630,10 +615,13 @@ def create_all_in_one_page() -> None:
                         on_change=lambda e: change("hour", e.value),
                     ).props("outlined dense").classes("w-36")
 
-        # 4. ChatGPT vẽ Thumb & Setup Chữ + Hiệu ứng song song trên 2 thẻ
+        # 4. ChatGPT quét chữ, tạo Playlist & vẽ Thumb + Folder Hiệu ứng Random song song 2 cột
         with ui.grid(columns=2).classes("w-full gap-4"):
             with app_card():
-                with section_header("ChatGPT vẽ thumbnail", "Tạo ảnh bằng backend phoma ngay trong quy trình All-in-One."):
+                with section_header(
+                    "ChatGPT quét chữ, tách Ca sĩ, SEO & vẽ Thumbnail",
+                    "Tự quét chữ/playlist, viết Title & Mô tả SEO mới, vẽ lại thumbnail và tách ca sĩ xóa nền PNG chèn cạnh list nhạc.",
+                ):
                     controls["gpt_check_btn"] = ui.button(
                         "Kiểm tra tài khoản",
                         icon="verified_user",
@@ -701,83 +689,29 @@ def create_all_in_one_page() -> None:
                     value=settings["image_prompt"],
                     on_change=lambda e: change("image_prompt", e.value),
                 ).props("outlined rows=3").classes("w-full")
+                fields["seo_prompt"] = ui.textarea(
+                    "Prompt Auto SEO tạo Title & Mô tả mới ({mp3_name} = tên nhạc MP3)",
+                    value=settings.get("seo_prompt", ""),
+                    on_change=lambda e: change("seo_prompt", e.value),
+                ).props("outlined rows=2").classes("w-full mt-2")
 
             with app_card():
                 with section_header(
-                    "Setup Chữ & Hiệu ứng chuyển động",
-                    "Tự động random vị trí cân đối, cỡ chữ vừa khung và nhiều hiệu ứng chuyển động đẹp mắt.",
+                    "Folder chèn hiệu ứng Random (nhiều lớp kiểu TV Composer)",
+                    "Mỗi folder nhập vào tự động lấy random 1 file hiệu ứng chồng lên video (vd: 4 folder → 4 hiệu ứng). Hỗ trợ .mov Alpha, .webm, .png, .gif, .mp4.",
                 ):
-                    fields["text_overlay_enabled"] = ui.switch(
-                        "Chèn chữ lên video",
-                        value=bool(settings.get("text_overlay_enabled", True)),
-                        on_change=lambda e: change("text_overlay_enabled", bool(e.value)),
-                    )
+                    controls["add_effect_btn"] = ui.button(
+                        "Thêm folder hiệu ứng",
+                        icon="create_new_folder",
+                        on_click=_add_effect_slot,
+                    ).props("outline dense")
 
-                with ui.column().classes("w-full gap-2") as text_fields_box:
-                    controls["text_fields_box"] = text_fields_box
-                    with ui.row().classes("w-full gap-2"):
-                        fields["overlay_title"] = ui.input(
-                            "Tên tiêu đề trên video",
-                            value=settings.get("overlay_title", ""),
-                            on_change=lambda e: change("overlay_title", e.value),
-                        ).props("outlined dense clearable placeholder='Ví dụ: Cứ Đi Rồi Sẽ Đến / Romantic Hits'").classes("flex-1")
-                        fields["overlay_subtitle"] = ui.input(
-                            "Dòng phụ phía trên (tùy chọn)",
-                            value=settings.get("overlay_subtitle", ""),
-                            on_change=lambda e: change("overlay_subtitle", e.value),
-                        ).props("outlined dense clearable placeholder='PLAYLIST'").classes("w-48")
+                effect_folders_container = ui.column().classes("w-full gap-2")
+                ui.label(
+                    "Chữ tiêu đề, playlist từng bài, vị trí cân đối, cỡ chữ và hiệu ứng chuyển động đều tự động gán & random riêng cho từng video."
+                ).classes("text-label-m text-muted mt-2")
 
-                    fields["overlay_song_list"] = ui.textarea(
-                        "Danh sách bài hát (mỗi dòng 1 bài — tự chia 1 hoặc 2 cột cân đối)",
-                        value=settings.get("overlay_song_list", ""),
-                        on_change=lambda e: change("overlay_song_list", e.value),
-                    ).props("outlined rows=6").classes("w-full")
-
-                    layout_val = (
-                        settings.get("text_layout_mode")
-                        if settings.get("text_layout_mode") in TEXT_LAYOUT_MODES
-                        else "random"
-                    )
-                    anim_val = (
-                        settings.get("text_animation_mode")
-                        if settings.get("text_animation_mode") in TEXT_ANIMATION_MODES
-                        else "random"
-                    )
-                    with ui.grid(columns=2).classes("w-full gap-2"):
-                        fields["text_layout_mode"] = ui.select(
-                            TEXT_LAYOUT_MODES,
-                            label="Vị trí đặt & cỡ chữ",
-                            value=layout_val,
-                            on_change=lambda e: change("text_layout_mode", e.value),
-                        ).props("outlined dense")
-                        fields["text_animation_mode"] = ui.select(
-                            TEXT_ANIMATION_MODES,
-                            label="Hiệu ứng chữ chuyển động",
-                            value=anim_val,
-                            on_change=lambda e: change("text_animation_mode", e.value),
-                        ).props("outlined dense")
-
-                    fields["auto_number_songs"] = ui.checkbox(
-                        "Tự đánh số 01, 02... nếu bài hát chưa có số thứ tự",
-                        value=bool(settings.get("auto_number_songs", True)),
-                        on_change=lambda e: change("auto_number_songs", bool(e.value)),
-                    )
-
-        # 5. Folder chèn hiệu ứng Random nhiều lớp (kiểu TV Composer)
-        with app_card():
-            with section_header(
-                "Folder chèn hiệu ứng Random (nhiều lớp kiểu TV Composer)",
-                "Mỗi folder nhập vào sẽ tự động lấy random 1 file hiệu ứng để chồng lên video (vd: 4 folder → 4 hiệu ứng). Hỗ trợ .mov Alpha, .webm, .png, .gif, .mp4.",
-            ):
-                controls["add_effect_btn"] = ui.button(
-                    "Thêm folder hiệu ứng",
-                    icon="create_new_folder",
-                    on_click=_add_effect_slot,
-                ).props("outline dense")
-
-            effect_folders_container = ui.column().classes("w-full gap-2")
-
-        # 6. Điều khiển & Bảng tiến độ
+        # 5. Điều khiển & Bảng tiến độ
         with app_card():
             with section_header("Điều khiển & Tiến độ từng bài nhạc", ""):
                 controls["status_label"] = ui.label(snap["message"]).classes("text-label-m text-info")
@@ -802,7 +736,7 @@ def create_all_in_one_page() -> None:
 
                 ui.separator().props("vertical").classes("h-6 mx-1")
                 controls["run_seo"] = ui.button("1. Tìm SEO", on_click=lambda: start_action("find_seo")).props("outline dense")
-                controls["run_thumb"] = ui.button("2. Vẽ Thumb", on_click=lambda: start_action("redraw_thumb")).props("outline dense")
+                controls["run_thumb"] = ui.button("2. Quét chữ & Vẽ Thumb", on_click=lambda: start_action("redraw_thumb")).props("outline dense")
                 controls["run_compose"] = ui.button("3. Video & Hiệu ứng", on_click=lambda: start_action("compose_video")).props("outline dense")
                 controls["run_flow"] = ui.button("4. Chạy Flow", on_click=lambda: start_action("flow_upload")).props("outline dense")
                 controls["run_auto_seo"] = ui.button("5. Auto SEO", on_click=lambda: start_action("auto_seo")).props("outline dense")
@@ -810,9 +744,10 @@ def create_all_in_one_page() -> None:
             columns = [
                 {"name": "index", "label": "#", "field": "index", "align": "left"},
                 {"name": "stem", "label": "Bài nhạc (MP3)", "field": "stem", "align": "left"},
-                {"name": "seo_title", "label": "Tiêu đề SEO tìm được", "field": "seo_title", "align": "left"},
+                {"name": "seo_title", "label": "Tiêu đề SEO mới (GPT)", "field": "seo_title", "align": "left"},
                 {"name": "seo_step", "label": "Tìm SEO", "field": "seo_step", "align": "center"},
                 {"name": "thumb_step", "label": "Thumb GPT", "field": "thumb_step", "align": "center"},
+                {"name": "overlay_text", "label": "Chữ & Playlist Video", "field": "overlay_text", "align": "left"},
                 {"name": "compose_step", "label": "Video & Hiệu ứng", "field": "compose_step", "align": "center"},
                 {"name": "flow_step", "label": "Quy trình Flow", "field": "flow_step", "align": "left"},
                 {"name": "auto_seo_step", "label": "Auto SEO", "field": "auto_seo_step", "align": "center"},

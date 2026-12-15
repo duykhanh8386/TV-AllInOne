@@ -5,7 +5,7 @@ import { Be } from "./gpt-account-store.js";
 import { Ol, jm } from "./browser-env-spoof.js";
 import { Sn } from "../media/image-type-sniff.js";
 import { Km } from "./prompt-composition.js";
-import { D7, I7, k7, ka, zl } from "./gpt-image-api.js";
+import { D7, I7, k7, ka, scanImageText, zl } from "./gpt-image-api.js";
 import { M7 } from "../media/image-file-utils.js";
 var Kl = class {
   constructor(a, n = 10) {
@@ -87,6 +87,7 @@ function nA(e = {
   getToken: a => Be.getToken(a),
   withPage: Ml,
   generate: I7,
+  scanText: scanImageText,
   download: D7,
   persist: M7,
   removeConversation: k7
@@ -100,6 +101,7 @@ function nA(e = {
     try {
       Hl.info("[GPT Image] Job started", {
         jobId: r.id,
+        mode: n.mode ?? "generate",
         model: n.model,
         referenceCount: n.images?.length ?? 0
       });
@@ -109,6 +111,21 @@ function nA(e = {
         stage: "preparing"
       }), await e.withPage(r.accountId, async (s, u) => {
         let m = Km();
+        if (n.mode === "scan") {
+          let textResult = await e.scanText(s, u, l, n, m, r, i.signal, x => {
+            o = x, Hl.info("[GPT Scan] Job step", {
+              jobId: r.id,
+              step: o
+            });
+          });
+          return i.signal.throwIfAborted(), ka(r, {
+            status: "success",
+            stage: "done",
+            textResult
+          }), {
+            conversationId: m.conversationId
+          };
+        }
         await e.generate(s, u, l, n, m, r, i.signal, x => {
           o = x, Hl.info("[GPT Image] Job step", {
             jobId: r.id,
@@ -172,6 +189,12 @@ function R7(e, a) {
   if (!Be.list().some(n => n.id === e)) throw new Error("Kh\xF4ng t\xECm th\u1EA5y t\xE0i kho\u1EA3n GPT.");
   return Gi.start(e, a);
 }
+function startScanJob(e, a) {
+  return R7(e, {
+    ...a,
+    mode: "scan"
+  });
+}
 function Wl(e) {
   return Gi.get(e);
 }
@@ -184,4 +207,4 @@ function Ti(e) {
 function P7() {
   return Gi.hasActiveJobs();
 }
-export { F7, P7, R7, Ti, Wl };
+export { F7, P7, R7, Ti, Wl, startScanJob };

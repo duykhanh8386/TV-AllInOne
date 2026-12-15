@@ -2,6 +2,7 @@ import Ul from "node:crypto";
 function Km() {
   return {
     generatedImages: [],
+    textChunks: [],
     streamCompleted: !1,
     blocked: !1
   };
@@ -226,4 +227,159 @@ function v7(e) {
 function C7(e) {
   return ["finished_successfully", "finished_partial", "incomplete"].includes(yn(e.status) ?? "");
 }
-export { E7, Km, g7, p7, v7, w7, y7 };
+function buildTextPreparePayload(e) {
+  return {
+    action: "next",
+    fork_from_shared_post: !1,
+    parent_message_id: Ul.randomUUID(),
+    model: "gpt-5-5",
+    client_prepare_state: "success",
+    timezone_offset_min: -480,
+    timezone: "Asia/Shanghai",
+    conversation_mode: {
+      kind: "primary_assistant"
+    },
+    system_hints: [],
+    partial_query: {
+      id: Ul.randomUUID(),
+      author: {
+        role: "user"
+      },
+      content: {
+        content_type: "text",
+        parts: [String(e.prompt ?? "").trim()]
+      }
+    },
+    supports_buffering: !0,
+    supported_encodings: ["v1"],
+    client_contextual_info: {
+      app_name: "chatgpt.com"
+    }
+  };
+}
+function buildTextConversationPayload(e, a = []) {
+  let n = String(e.prompt ?? "").trim(),
+    t = a.length ? {
+      content_type: "multimodal_text",
+      parts: [...a.map(r => ({
+        content_type: "image_asset_pointer",
+        asset_pointer: `file-service://${r.fileId}`,
+        width: r.width,
+        height: r.height,
+        size_bytes: r.size
+      })), n]
+    } : {
+      content_type: "text",
+      parts: [n]
+    };
+  return {
+    action: "next",
+    turn_attribution: {
+      turn_trigger: "composer"
+    },
+    is_do_not_remember: !1,
+    messages: [{
+      id: Ul.randomUUID(),
+      author: {
+        role: "user"
+      },
+      create_time: Date.now() / 1e3,
+      content: t,
+      metadata: {
+        developer_mode_connector_ids: [],
+        selected_github_repos: [],
+        selected_all_github_repos: !1,
+        system_hints: [],
+        serialization_metadata: {
+          custom_symbol_offsets: []
+        },
+        ...(a.length ? {
+          attachments: a.map(r => ({
+            id: r.fileId,
+            mimeType: r.mime,
+            name: r.name,
+            size: r.size,
+            width: r.width,
+            height: r.height
+          }))
+        } : {})
+      }
+    }],
+    parent_message_id: Ul.randomUUID(),
+    model: "gpt-5-5",
+    client_prepare_state: "sent",
+    timezone_offset_min: -480,
+    timezone: "Asia/Shanghai",
+    conversation_mode: {
+      kind: "primary_assistant"
+    },
+    enable_message_followups: !0,
+    system_hints: [],
+    supports_buffering: !0,
+    supported_encodings: ["v1"],
+    paragen_cot_summary_display_override: "allow",
+    force_parallel_switch: "auto",
+    client_contextual_info: {
+      is_dark_mode: !1,
+      time_since_loaded: 1200,
+      page_height: 1072,
+      page_width: 1724,
+      pixel_ratio: 1.2,
+      screen_height: 1440,
+      screen_width: 2560,
+      app_name: "chatgpt.com"
+    }
+  };
+}
+function collectTextStreamChunk(e, a) {
+  if (y7(e, a), a === "[DONE]") return;
+  let n;
+  try {
+    n = Ge(JSON.parse(a));
+  } catch {
+    return;
+  }
+  e.textChunks || (e.textChunks = []);
+  let appendIfPart = (item) => {
+    let p = typeof item?.p == "string" ? item.p : "";
+    let o = typeof item?.o == "string" ? item.o : "";
+    let v = item?.v;
+    if (typeof v == "string" && (!p || p.startsWith("/message/content/parts/")) && (!o || o === "append")) {
+      e.textChunks.push(v);
+    }
+  };
+  if (typeof n.v == "string") {
+    appendIfPart(n);
+  } else if (Array.isArray(n.v)) {
+    for (let item of n.v) appendIfPart(item);
+  }
+}
+function extractAssistantTextFromConversation(e) {
+  let root = Ge(e),
+    mapping = Ge(root.mapping);
+  let pickMessageText = msg => {
+    let m = Ge(msg);
+    if (yn(Ge(m.author).role) !== "assistant") return;
+    if (m.recipient === "tool") return;
+    let ctype = yn(Ge(m.content).content_type) ?? "";
+    if (ctype === "thoughts" || ctype === "reasoning_recap") return;
+    return S7(m);
+  };
+  let cur = yn(root.current_node),
+    visited = new Set();
+  for (; cur && !visited.has(cur);) {
+    visited.add(cur);
+    let node = Ge(mapping[cur]),
+      txt = pickMessageText(node.message);
+    if (txt) return txt;
+    cur = yn(node.parent);
+  }
+  let nodes = Object.values(mapping).filter(Boolean).sort((a, b) => Number(Ge(Ge(a).message).create_time || 0) - Number(Ge(Ge(b).message).create_time || 0)),
+    latest;
+  for (let node of nodes) {
+    let txt = pickMessageText(Ge(node).message);
+    if (txt) latest = txt;
+  }
+  return latest;
+}
+export { E7, Km, buildTextConversationPayload, buildTextPreparePayload, collectTextStreamChunk, extractAssistantTextFromConversation, g7, p7, v7, w7, y7 };

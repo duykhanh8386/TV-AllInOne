@@ -4,7 +4,7 @@ import { setTimeout as Hm } from "node:timers/promises";
 import { D } from "../logging/logger.js";
 import { jf, wa } from "../browser/browser-profiles.js";
 import { Om, Um, Vm, Ya } from "./browser-env-spoof.js";
-import { E7, g7, p7, v7, w7, y7 } from "./prompt-composition.js";
+import { E7, buildTextConversationPayload, buildTextPreparePayload, collectTextStreamChunk, extractAssistantTextFromConversation, g7, p7, v7, w7, y7 } from "./prompt-composition.js";
 function zl(e) {
   return {
     ...e
@@ -242,4 +242,63 @@ async function k7(e, a, n, t = wa) {
   });
   Ya(r.status, "D\u1ECDn d\u1EB9p h\u1ED9i tho\u1EA1i GPT");
 }
-export { D7, I7, k7, ka, zl };
+async function scanImageText(e, a, n, t, r, i, o, l) {
+  l("request chat requirements");
+  let s = await Om(e, n, a, l),
+    u = Vm(s),
+    m = [];
+  for (let B of t.images ?? []) l("upload reference image"), m.push(await Z0(e, n, B, o));
+  l("request conversation prepare"), Pi.info("[GPT Scan] Sending prepare request", {
+    jobId: i.id,
+    model: t.model
+  });
+  let c = await wa(e, n, "/backend-api/f/conversation/prepare", {
+    method: "POST",
+    body: buildTextPreparePayload(t),
+    headers: {
+      ...u,
+      Accept: "*/*"
+    }
+  });
+  Pi.info("[GPT Scan] Prepare response", {
+    jobId: i.id,
+    status: c.status,
+    contentType: c.contentType ?? "unknown",
+    ...Y0(c.body)
+  }), Ya(c.status, "Chuẩn bị quét chữ thumbnail");
+  let d = g7(Jl(c.body).conduit_token);
+  l("start text scan conversation"), ka(i, {
+    stage: "streaming"
+  });
+  let x = await jf(e, n, "/backend-api/f/conversation", buildTextConversationPayload(t, m), {
+    ...u,
+    ...d,
+    "X-Oai-Turn-Trace-Id": W0.randomUUID()
+  }, B => collectTextStreamChunk(r, B));
+  if (Ya(x, "Quét chữ thumbnail ChatGPT"), r.error) throw new Error(r.error);
+  if (r.blocked) throw new Error("ChatGPT từ chối nội dung ảnh tham chiếu.");
+  let h = "";
+  if (r.conversationId) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      o.throwIfAborted();
+      let convResp = await wa(e, n, `/backend-api/conversation/${encodeURIComponent(r.conversationId)}`);
+      if (convResp.status >= 200 && convResp.status < 300) {
+        let extracted = extractAssistantTextFromConversation(Jl(convResp.body));
+        if (extracted && extracted.trim()) {
+          h = extracted.trim();
+          break;
+        }
+      }
+      attempt < 3 && (await Hm(1200, void 0, {
+        signal: o
+      }));
+    }
+  }
+  if (!h) {
+    let streamed = typeof r.text == "string" && r.text.trim() ? r.text.trim() : (r.textChunks ?? []).join("").trim();
+    h = streamed;
+  }
+  if (!h) throw new Error("ChatGPT không trả kết quả quét chữ.");
+  return h;
+}
+export { D7, I7, k7, ka, scanImageText, zl };

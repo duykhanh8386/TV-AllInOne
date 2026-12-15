@@ -479,9 +479,11 @@ class MuseCookieEngineTests(unittest.TestCase):
         ui_text = Path("web/components/all_in_one.py").read_text(encoding="utf-8")
         self.assertNotIn("muse_cookie_input", ui_text)
         self.assertNotIn("muse_headless", ui_text)
+        self.assertNotIn("overlay_song_list", ui_text)
+        self.assertNotIn("text_layout_mode", ui_text)
         self.assertIn("source_video_folder", ui_text)
         self.assertIn("effect_folders", ui_text)
-        self.assertIn("overlay_song_list", ui_text)
+        self.assertIn("overlay_text", ui_text)
 
     def test_create_driver_skips_mismatched_bundled_and_prefers_selenium_manager(self):
         with tempfile.TemporaryDirectory() as tmp:

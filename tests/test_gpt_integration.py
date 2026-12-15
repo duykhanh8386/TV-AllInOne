@@ -34,6 +34,7 @@ class WorkerTests(unittest.TestCase):
                 {"action": "add", "session": "fake-token-for-test", "name": "Test"},
                 {"action": "accounts"},
                 {"action": "start", "prompt": "", "size": "auto", "model": "gpt-image-2", "images": []},
+                {"action": "start_scan", "prompt": "", "model": "gpt-image-2", "images": []},
             ]
             result = subprocess.run(
                 ["node", str(ROOT / "gpt_backend" / "worker.js")],
@@ -41,10 +42,11 @@ class WorkerTests(unittest.TestCase):
                 text=True, encoding="utf-8", capture_output=True, env=env, check=True, timeout=30,
             )
             responses = [json.loads(line) for line in result.stdout.splitlines()]
-            self.assertEqual(len(responses), 3)
+            self.assertEqual(len(responses), 4)
             self.assertEqual(responses[1]["result"][0]["name"], "Test")
             self.assertNotIn("fake-token-for-test", result.stdout)
             self.assertIn("error", responses[2])
+            self.assertIn("error", responses[3])
 
     def test_route_access_is_loopback_only(self):
         def request(host):
@@ -80,13 +82,13 @@ class WorkerTests(unittest.TestCase):
                 captured.update(kwargs)
                 return type("AnalysisResult", (), {"pure": [], "scripts": [], "binaries": [], "datas": []})()
 
-            env = {"TVAUTOMATION_FFMPEG_DIR": temp, "TVAUTOMATION_CHROMEDRIVER": str(root / "chromedriver.exe")}
+            env = {"TVALLINONE_FFMPEG_DIR": temp, "TVALLINONE_CHROMEDRIVER": str(root / "chromedriver.exe")}
             with patch.dict(os.environ, env), \
                  patch.object(hooks, "collect_data_files", return_value=[]), \
                  patch.object(hooks, "collect_dynamic_libs", return_value=[]), \
                  patch.object(hooks, "collect_submodules", return_value=[]), \
                  patch.object(hooks, "copy_metadata", return_value=[]):
-                runpy.run_path(str(ROOT / "Tuat Videos.spec"), init_globals={
+                runpy.run_path(str(ROOT / "TV AllInOne.spec"), init_globals={
                     "SPECPATH": str(ROOT), "Analysis": analysis,
                     "PYZ": lambda *args: None, "EXE": lambda *args, **kwargs: None,
                     "COLLECT": lambda *args, **kwargs: None,
@@ -204,6 +206,186 @@ class PhomaPublishingTests(unittest.TestCase):
             with self.assertRaises(ChatGPTSessionNeedsAction) as caught:
                 self.generate(request=self.receipt)
         self.assertEqual(caught.exception.reason, "quota")
+
+    def test_parse_scanned_thumbnail_text_cleans_tracks_dedups_and_preserves_ai_playlist(self):
+        fenced = """Here is the JSON result:
+```json
+{
+  "has_thumb_text": true,
+  "thumb_title": "  Cứ Đi Rồi Sẽ Đến  ",
+  "thumb_subtitle": "PLAYLIST",
+  "thumb_songs": [
+    "01. Cứ đi rồi sẽ đến",
+    "02. Ngày còn đôi mươi",
+    "Bên ấy em có ai rồi .09",
+    "01. Cứ đi rồi sẽ đến"
+  ],
+  "generated_songs": ["Should Be Cleared When Thumb Has >= 2 Songs"]
+}
+```"""
+        parsed = phoma.parse_scanned_thumbnail_text(fenced)
+        self.assertTrue(parsed["has_thumb_text"])
+        self.assertEqual(parsed["thumb_title"], "Cứ Đi Rồi Sẽ Đến")
+        self.assertEqual(parsed["thumb_subtitle"], "PLAYLIST")
+        self.assertEqual(
+            parsed["thumb_songs"],
+            ["Cứ đi rồi sẽ đến", "Ngày còn đôi mươi", "Bên ấy em có ai rồi"],
+        )
+        self.assertEqual(parsed["generated_songs"], [])
+
+        no_thumb_playlist = json.dumps({
+            "has_thumb_text": False,
+            "thumb_title": "",
+            "thumb_subtitle": "",
+            "thumb_songs": [],
+            "generated_songs": ["1. Ni Plata Ni Nada", "02) Mujer Traidora", "Cajón de Madera", "Ni Plata Ni Nada"],
+        })
+        parsed2 = phoma.parse_scanned_thumbnail_text(no_thumb_playlist)
+        self.assertFalse(parsed2["has_thumb_text"])
+        self.assertEqual(parsed2["thumb_songs"], [])
+        self.assertEqual(parsed2["generated_songs"], ["Ni Plata Ni Nada", "Mujer Traidora", "Cajón de Madera"])
+
+    def test_scan_thumbnail_text_polls_handles_stop_and_auth_pause(self):
+        raw_json = json.dumps({
+            "has_thumb_text": True,
+            "thumb_title": "Romantic",
+            "thumb_subtitle": "Romantic",
+            "thumb_songs": [],
+            "generated_songs": ["Mast Nazron Se", "Meri Aashiqui"],
+        })
+        with patch.object(self.generator, "ensure_ready"), \
+             patch.object(phoma, "wait_interruptibly") as wait, \
+             patch.object(gpt_service, "call", side_effect=[
+                 {"id": self.job_id},
+                 {"status": "running", "stage": "streaming"},
+                 {"status": "success", "textResult": raw_json},
+             ]) as call:
+            scanned = self.generator.scan_thumbnail_text(
+                self.reference,
+                song_title="Romantic Hits",
+                model="gpt-6",
+            )
+        self.assertEqual(call.call_args_list[0].args, ("start_scan",))
+        self.assertTrue(call.call_args_list[0].kwargs["cleanup"])
+        wait.assert_called_once_with(1)
+        self.assertEqual(scanned["thumb_title"], "Romantic")
+        self.assertEqual(scanned["thumb_subtitle"], "")
+        self.assertEqual(scanned["generated_songs"], ["Mast Nazron Se", "Meri Aashiqui"])
+
+        run = create_run_context("phoma-scan-stop")
+        self.addCleanup(run.cleanup)
+        with bind_run_context(run), \
+             patch.object(self.generator, "ensure_ready"), \
+             patch.object(phoma, "wait_interruptibly", side_effect=lambda _s: (run.request_stop(), run.checkpoint())), \
+             patch.object(gpt_service, "call", side_effect=[
+                 {"id": self.job_id},
+                 {"status": "running", "stage": "streaming"},
+                 {"status": "cancelled"},
+             ]) as call:
+            with self.assertRaises(TaskStopped):
+                self.generator.scan_thumbnail_text(self.reference, song_title="Test")
+        self.assertEqual(call.call_args_list[-1].args, ("cancel",))
+
+        with patch.object(self.generator, "ensure_ready"), \
+             patch.object(gpt_service, "call", side_effect=[
+                 {"id": self.job_id},
+                 {"status": "error", "errorCode": "account_auth"},
+             ]):
+            with self.assertRaises(ChatGPTSessionNeedsAction):
+                self.generator.scan_thumbnail_text(self.reference, song_title="Test")
+
+    def test_seo_metadata_prompt_generation_sanitization_and_singer_cutout(self):
+        prompt = phoma.build_seo_generation_prompt(
+            "Cu Di Roi Se Den [abc12345678].mp3",
+            phoma.DEFAULT_SEO_PROMPT,
+            reference_title="Ref Title",
+            playlist_songs=["Cứ đi rồi sẽ đến", "Tìm em"],
+        )
+        self.assertIn('"Cu Di Roi Se Den"', prompt)
+        self.assertIn("01. Cứ đi rồi sẽ đến", prompt)
+
+        seo_json = json.dumps({
+            "title": "New CTR Title <2027> " + ("X" * 120),
+            "description": "Hook <fast>\n\n\n\n01. Track 1\n#chill",
+        })
+        parsed_seo = phoma.parse_generated_seo_metadata(seo_json)
+        self.assertNotIn("<", parsed_seo["title"])
+        self.assertNotIn(">", parsed_seo["title"])
+        self.assertLessEqual(len(parsed_seo["title"].encode("utf-16-le")), 196)
+        self.assertNotIn("<", parsed_seo["description"])
+        self.assertNotIn("\n\n\n", parsed_seo["description"])
+
+        with patch.object(self.generator, "ensure_ready"), \
+             patch.object(gpt_service, "call", side_effect=[
+                 {"id": self.job_id},
+                 {"status": "success", "textResult": '{"title": "Best SEO Title", "description": "SEO Desc"}'},
+             ]) as call:
+            res_seo = self.generator.generate_seo_metadata("My Track.mp3")
+        self.assertEqual(call.call_args_list[0].args, ("start_scan",))
+        self.assertEqual(call.call_args_list[0].kwargs["images"], [])
+        self.assertEqual(res_seo, {"title": "Best SEO Title", "description": "SEO Desc"})
+
+        cutout_src = self.root / "cutout_src.png"
+        cutout_src.write_bytes(b"\x89PNG\r\n\x1a\nFAKE_CUTOUT")
+        with patch.object(self.generator, "ensure_ready"), \
+             patch.object(gpt_service, "call", side_effect=[
+                 {"id": self.job_id},
+                 {"status": "success"},
+             ]) as call, \
+             patch.object(phoma, "generated_image", return_value=cutout_src):
+            out_cut = self.generator.extract_singer_cutout(
+                self.reference,
+                str(self.root / "dest.singer"),
+                model="gpt-6",
+                cleanup=True,
+            )
+        self.assertEqual(call.call_args_list[0].args, ("start",))
+        self.assertEqual(call.call_args_list[0].kwargs["size"], "auto")
+        self.assertEqual(Path(out_cut).read_bytes(), b"\x89PNG\r\n\x1a\nFAKE_CUTOUT")
+
+    def test_master_prompt_sentinel_resilient_json_and_automatic_parse_retry(self):
+        scan_prompt = phoma.build_thumbnail_scan_prompt("Song ABC", "Desc")
+        seo_prompt = phoma.build_seo_generation_prompt("Song ABC.mp3")
+        for p in (scan_prompt, seo_prompt):
+            self.assertIn(phoma.JSON_START_TAG, p)
+            self.assertIn(phoma.JSON_END_TAG, p)
+            self.assertIn("[SYSTEM MASTER DIRECTIVE", p)
+
+        # 1) Noisy distractor braces outside sentinel tags + unescaped newline + trailing comma inside tags
+        noisy_seo = (
+            'Here is some {distractor: "ignore me"} prose before the tag.\n'
+            f"{phoma.JSON_START_TAG}\n"
+            '{"title": "Tuyệt Phẩm Nhạc Trẻ 2027",\n'
+            ' "description": "Line 1\nLine 2 #nhactre",}\n'
+            f"{phoma.JSON_END_TAG}\n"
+            'Hope {this: "helps"}!'
+        )
+        parsed_seo = phoma.parse_generated_seo_metadata(noisy_seo)
+        self.assertEqual(parsed_seo["title"], "Tuyệt Phẩm Nhạc Trẻ 2027")
+        self.assertEqual(parsed_seo["description"], "Line 1\nLine 2 #nhactre")
+
+        # 2) Labeled non-JSON fallback (Title/Mô tả labels without braces)
+        labeled = (
+            "**Tiêu đề SEO**: Tình Ca Bolero Bất Hủ 2027\n"
+            "**Mô tả**:\nTuyển tập nhạc trữ tình sâu lắng nhất.\n#bolero #nhactrutinh"
+        )
+        parsed_labeled = phoma.parse_generated_seo_metadata(labeled)
+        self.assertEqual(parsed_labeled["title"], "Tình Ca Bolero Bất Hủ 2027")
+        self.assertIn("Tuyển tập nhạc trữ tình sâu lắng nhất.", parsed_labeled["description"])
+
+        # 3) Automatic parse-retry once when attempt 1 returns unparseable text
+        retry_valid = f"{phoma.JSON_START_TAG}\n{{\"title\": \"Retry OK\", \"description\": \"Valid Desc\"}}\n{phoma.JSON_END_TAG}"
+        job2 = str(uuid.uuid4())
+        with patch.object(self.generator, "ensure_ready"), \
+             patch.object(gpt_service, "call", side_effect=[
+                 {"id": self.job_id},
+                 {"status": "success", "textResult": "Xin lỗi, để tôi suy nghĩ một chút nhé..."},
+                 {"id": job2},
+                 {"status": "success", "textResult": retry_valid},
+             ]) as call:
+            retried = self.generator.generate_seo_metadata("Retry Song.mp3")
+        self.assertEqual(retried, {"title": "Retry OK", "description": "Valid Desc"})
+        self.assertIn("CRITICAL RETRY REMINDER", call.call_args_list[2].kwargs["prompt"])
 
 
 if __name__ == "__main__":

@@ -94,10 +94,12 @@ class TvAllInOneIsolationTests(unittest.TestCase):
                 if hasattr(el, "_props") and el._props.get("label")
             }
             self.assertIn("Folder Video có sẵn (kho video nền random)", input_labels)
-            self.assertIn("Tên tiêu đề trên video", input_labels)
-            self.assertIn("Danh sách bài hát (mỗi dòng 1 bài — tự chia 1 hoặc 2 cột cân đối)", input_labels)
             self.assertIn("Folder hiệu ứng 1", input_labels)
+            self.assertIn("Prompt Auto SEO tạo Title & Mô tả mới ({mp3_name} = tên nhạc MP3)", input_labels)
             self.assertNotIn("Dán Cookie Muse AI (JSON / Netscape / Header)", input_labels)
+            self.assertNotIn("Tên tiêu đề trên video", input_labels)
+            self.assertNotIn("Danh sách bài hát (mỗi dòng 1 bài — tự chia 1 hoặc 2 cột cân đối)", input_labels)
+            self.assertNotIn("Folder lưu Video đã ghép hiệu ứng (tùy chọn)", input_labels)
             switch_texts = {
                 el.text for el in client.elements.values()
                 if isinstance(el, ui.switch)

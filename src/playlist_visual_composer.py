@@ -10,6 +10,7 @@ import struct
 import subprocess
 import tempfile
 import unicodedata
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -30,6 +31,7 @@ from src.utils import (
     normalize_path,
 )
 from src.video_loop_transition import create_dissolve_loop_playlist
+from src.video_publishing import reference_search_query
 
 CANVAS_WIDTH = 1920
 CANVAS_HEIGHT = 1080
@@ -51,6 +53,13 @@ TEXT_LAYOUT_MODES: dict[str, str] = {
 }
 CONCRETE_TEXT_LAYOUTS: tuple[str, ...] = tuple(
     key for key in TEXT_LAYOUT_MODES if key != "random"
+)
+CONCRETE_SINGER_TEXT_LAYOUTS: tuple[str, ...] = (
+    "singer_left_right_stage",
+    "singer_right_left_stage",
+    "singer_center_split_stage",
+    "singer_bottom_left_header_top",
+    "singer_bottom_right_header_top",
 )
 
 TEXT_ANIMATION_MODES: dict[str, str] = {
@@ -145,6 +154,16 @@ _SONG_FONT_CANDIDATES: tuple[str, ...] = (
 )
 
 _NUMBER_PREFIX_RE = re.compile(r"^\s*(?:[•\-\*]\s*)?\d{1,3}\s*[\.\)\-:]\s*")
+_COPY_INDEX_SUFFIX_RE = re.compile(r"\s*\(\d{1,2}\)\s*$")
+_HASHTAG_RE = re.compile(r"#\S+")
+_LONG_PAREN_LIST_RE = re.compile(r"\([^)]{18,}\)")
+_DESC_TIMESTAMP_RE = re.compile(
+    r"^\s*(?:[-•\*]\s*)?(?:\d{1,3}\s*[\.\)\-:]\s*)?(?:\[?\(?\d{1,2}:\d{2}(?::\d{2})?\)?\]?)\s*[-–—:|]*\s*(.+?)\s*$"
+)
+_DESC_TRAILING_TIME_RE = re.compile(
+    r"^\s*(?:[-•\*]\s*)?(?:\d{1,3}\s*[\.\)\-:]\s*)?(.+?)\s*[-–—:|]*\s*(?:\[?\(?\d{1,2}:\d{2}(?::\d{2})?\)?\]?)\s*$"
+)
+_DESC_NUMBERED_TRACK_RE = re.compile(r"^\s*(?:[-•\*]\s*)?\d{1,2}\s*[\.\)\-]\s+(.+?)\s*$")
 
 
 @dataclass(frozen=True)
@@ -154,6 +173,19 @@ class FontMetrics:
     units_per_em: int
     advance_by_glyph: tuple[int, ...]
     cmap: dict[int, int]
+
+
+@dataclass(frozen=True)
+class SingerPlacement:
+    image_path: str
+    x: int
+    y: int
+    width: int
+    height: int
+    box_x: int
+    box_y: int
+    box_width: int
+    box_height: int
 
 
 @dataclass(frozen=True)
@@ -175,6 +207,8 @@ class TextPlacementPlan:
     song_size: int
     # List of (column_index, align_an, anchor_x, y_top, row_step, max_col_width, rows)
     song_columns: tuple[tuple[int, int, int, int, int, int, tuple[str, ...]], ...]
+    title_lines: tuple[str, ...] = ()
+    singer_placement: SingerPlacement | None = None
 
 
 def _path_key(value: str | os.PathLike[str]) -> str:
@@ -279,6 +313,109 @@ def format_song_list_lines(raw_text: str, *, auto_number: bool = True) -> list[s
         else:
             formatted.append(f"{idx:02d}. {line}")
     return formatted
+
+
+def _strip_missing_font_symbols(text: str) -> str:
+    kept: list[str] = []
+    for ch in unicodedata.normalize("NFC", str(text or "")):
+        if ord(ch) >= 0x1F000 or ch in {"\ufe0e", "\ufe0f", "\u200d"}:
+            kept.append(" ")
+        elif unicodedata.category(ch) == "So" and ch not in {"©", "®", "™"}:
+            kept.append(" ")
+        else:
+            kept.append(ch)
+    return " ".join("".join(kept).split())
+
+
+def clean_fallback_video_title(
+    reference_title: str = "",
+    mp3_name: str = "",
+    stem: str = "",
+) -> str:
+    """Distill a clean on-screen video title from YouTube SEO title or MP3 filename."""
+    candidates = [
+        str(reference_title or "").strip(),
+        str(mp3_name or "").strip(),
+        str(stem or "").strip(),
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        text = reference_search_query(raw)
+        text = _COPY_INDEX_SUFFIX_RE.sub("", text).strip()
+        text = _HASHTAG_RE.sub(" ", text)
+        text = _strip_missing_font_symbols(text)
+        # Keep the lead song/mix clause when noisy SEO tails are separated by pipes or double slashes.
+        clauses = [part.strip(" -–—:|•.,") for part in re.split(r"\s*(?:\||//)\s*", text) if part.strip(" -–—:|•.,")]
+        if clauses:
+            lead = next((c for c in clauses if len(c) >= 4), clauses[0])
+            text = lead
+        if len(text) > 52:
+            shortened = _LONG_PAREN_LIST_RE.sub("", text).strip(" -–—:|•.,")
+            if len(shortened) >= 4:
+                text = shortened
+        text = " ".join(text.split()).strip(" -–—:|•.,")
+        if len(text) > 62:
+            cut = text[:60].rsplit(" ", 1)[0].strip(" -–—:|•.,")
+            text = cut if len(cut) >= 12 else text[:60].rstrip()
+        if text:
+            return text
+    return "Music Mix"
+
+
+def extract_songs_from_description(description: str, *, max_songs: int = 16) -> list[str]:
+    """Extract track names from timestamped or numbered YouTube descriptions locally."""
+    if not description:
+        return []
+    timestamped: list[str] = []
+    numbered: list[str] = []
+    for raw_line in str(description).replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        line = re.sub(r"https?://\S+", "", raw_line).strip()
+        if not line:
+            continue
+        m_ts = _DESC_TIMESTAMP_RE.match(line) or _DESC_TRAILING_TIME_RE.match(line)
+        if m_ts:
+            track = _NUMBER_PREFIX_RE.sub("", m_ts.group(1)).strip(" -–—:|•.")
+            track = _strip_missing_font_symbols(track)
+            if len(track) >= 2:
+                timestamped.append(track)
+            continue
+        m_num = _DESC_NUMBERED_TRACK_RE.match(line)
+        if m_num:
+            track = _strip_missing_font_symbols(m_num.group(1).strip(" -–—:|•."))
+            if len(track) >= 2:
+                numbered.append(track)
+
+    chosen = timestamped if len(timestamped) >= 3 else (numbered if len(numbered) >= 3 else [])
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in chosen:
+        key = item.casefold()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(item)
+            if len(deduped) >= max_songs:
+                break
+    return deduped
+
+
+def wrap_balanced_title_lines(text: str, *, max_line_chars: int = 26) -> tuple[str, ...]:
+    """Wrap a long single-line title into at most 2 visually balanced lines at word spaces."""
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return ()
+    if len(split_graphemes(clean)) <= max_line_chars or " " not in clean:
+        return (clean,)
+    target_mid = len(clean) / 2.0
+    space_indices = [idx for idx, ch in enumerate(clean) if ch == " " and 0 < idx < len(clean) - 1]
+    if not space_indices:
+        return (clean,)
+    best_idx = min(space_indices, key=lambda idx: abs(idx - target_mid))
+    left = clean[:best_idx].strip()
+    right = clean[best_idx + 1 :].strip()
+    if not left or not right:
+        return (clean,)
+    return (left, right)
 
 
 def _font_search_dirs() -> list[Path]:
@@ -568,13 +705,23 @@ def build_text_placement_plan(
     song_lines: list[str],
     layout_mode: str = "random",
     animation_mode: str = "random",
+    singer_image_path: str = "",
+    singer_size: tuple[int, int] | None = None,
     rng: random.Random | None = None,
 ) -> TextPlacementPlan:
     """Choose balanced camera-safe coordinates, font sizes, palette, and animation."""
     chooser = rng or random.Random()
     clean_title = " ".join(str(title or "").split())
     clean_sub = " ".join(str(subtitle or "").split())
-    chosen_layout = layout_mode if layout_mode in CONCRETE_TEXT_LAYOUTS else chooser.choice(CONCRETE_TEXT_LAYOUTS)
+    has_singer = bool(singer_size and singer_size[0] > 0 and singer_size[1] > 0)
+    if has_singer:
+        chosen_layout = (
+            layout_mode
+            if layout_mode in CONCRETE_SINGER_TEXT_LAYOUTS
+            else chooser.choice(CONCRETE_SINGER_TEXT_LAYOUTS)
+        )
+    else:
+        chosen_layout = layout_mode if layout_mode in CONCRETE_TEXT_LAYOUTS else chooser.choice(CONCRETE_TEXT_LAYOUTS)
     chosen_anim = animation_mode if animation_mode in CONCRETE_TEXT_ANIMATIONS else chooser.choice(CONCRETE_TEXT_ANIMATIONS)
     palette = chooser.choice(_COLOR_PALETTES)
 
@@ -584,12 +731,95 @@ def build_text_placement_plan(
     song_font = _pick_compatible_font(_SONG_FONT_CANDIDATES, song_sample or combined_title_sample, chooser, top_pool=4)
 
     # Geometry per layout preset on 1920x1080 avoiding top-left/top-right HUD & bottom timecode bar.
-    if chosen_layout == "split_center_top":
-        title_x, title_y, title_max_w = 960, (175 if clean_sub else 155), 1020
+    title_lines = wrap_balanced_title_lines(
+        clean_title,
+        max_line_chars=26 if chosen_layout in ("left_showcase", "right_showcase") else 30,
+    )
+    two_line_title = len(title_lines) > 1
+    singer_box: tuple[int, int, int, int] | None = None
+
+    if has_singer:
+        sub_y = 82
+        title_y = 198 if two_line_title else (178 if clean_sub else 155)
+        y_col_min = 325
+        if chosen_layout == "singer_left_right_stage":
+            singer_box = (90, 140, 630, 940)
+            title_x, title_max_w, sub_x = 1295, 960, 1295
+            if len(song_lines) > 8:
+                left_rows, right_rows = _split_songs_into_two(song_lines)
+                raw_columns = [
+                    (0, 4, 800, 470, y_col_min, 885, left_rows),
+                    (1, 4, 1315, 470, y_col_min, 885, right_rows),
+                ]
+            else:
+                raw_columns = [(0, 4, 810, 940, y_col_min, 885, list(song_lines))] if song_lines else []
+        elif chosen_layout == "singer_right_left_stage":
+            singer_box = (1200, 140, 630, 940)
+            title_x, title_max_w, sub_x = 625, 960, 625
+            if len(song_lines) > 8:
+                left_rows, right_rows = _split_songs_into_two(song_lines)
+                raw_columns = [
+                    (0, 4, 125, 470, y_col_min, 885, left_rows),
+                    (1, 4, 640, 470, y_col_min, 885, right_rows),
+                ]
+            else:
+                raw_columns = [(0, 4, 135, 940, y_col_min, 885, list(song_lines))] if song_lines else []
+        elif chosen_layout == "singer_center_split_stage":
+            singer_box = (690, 310, 540, 770)
+            title_x, title_max_w, sub_x = 960, 1340, 960
+            split_cols = _split_songs_into_two(song_lines)
+            col_specs = ((0, 4, 115, 520), (1, 6, 1805, 520))
+            raw_columns = [
+                (spec[0], spec[1], spec[2], spec[3], y_col_min, 885, rows)
+                for spec, rows in zip(col_specs, split_cols)
+                if rows
+            ]
+        elif chosen_layout == "singer_bottom_left_header_top":
+            singer_box = (105, 310, 580, 770)
+            title_x, title_max_w, sub_x = 960, 1360, 960
+            if len(song_lines) > 8:
+                left_rows, right_rows = _split_songs_into_two(song_lines)
+                raw_columns = [
+                    (0, 4, 745, 490, y_col_min, 885, left_rows),
+                    (1, 4, 1285, 490, y_col_min, 885, right_rows),
+                ]
+            else:
+                raw_columns = [(0, 4, 765, 980, y_col_min, 885, list(song_lines))] if song_lines else []
+        else:  # singer_bottom_right_header_top
+            singer_box = (1235, 310, 580, 770)
+            title_x, title_max_w, sub_x = 960, 1360, 960
+            if len(song_lines) > 8:
+                left_rows, right_rows = _split_songs_into_two(song_lines)
+                raw_columns = [
+                    (0, 4, 125, 490, y_col_min, 885, left_rows),
+                    (1, 4, 665, 490, y_col_min, 885, right_rows),
+                ]
+            else:
+                raw_columns = [(0, 4, 145, 980, y_col_min, 885, list(song_lines))] if song_lines else []
+    elif not song_lines:
+        if chosen_layout == "split_center_top":
+            title_x, title_y, title_max_w = 960, (205 if clean_sub else 185), 1120
+            sub_x, sub_y = 960, 105
+        elif chosen_layout == "left_showcase":
+            title_x, title_y, title_max_w = 560, (745 if two_line_title else 765), 860
+            sub_x, sub_y = 560, 665
+        elif chosen_layout == "right_showcase":
+            title_x, title_y, title_max_w = 1360, (745 if two_line_title else 765), 860
+            sub_x, sub_y = 1360, 665
+        elif chosen_layout == "center_top_left_list":
+            title_x, title_y, title_max_w = 560, (235 if clean_sub else 210), 860
+            sub_x, sub_y = 560, 135
+        else:  # center_top_right_list
+            title_x, title_y, title_max_w = 960, (755 if two_line_title else 780), 1120
+            sub_x, sub_y = 960, 675
+        raw_columns = []
+    elif chosen_layout == "split_center_top":
+        title_x, title_y, title_max_w = 960, (190 if (clean_sub and two_line_title) else (175 if clean_sub else (170 if two_line_title else 155))), 1020
         sub_x, sub_y = 960, 96
+        y_col_min = 355 if two_line_title else 320
         col_specs = (
-            ("left", 4, 125, 670, 320, 860),
-            ("right", 6, 1795, 670, 320, 860),
+            ("left", 4, 125, 670, y_col_min, 860),
+            ("right", 6, 1795, 670, y_col_min, 860),
         )
         split_cols = _split_songs_into_two(song_lines)
         raw_columns = [
@@ -599,59 +829,66 @@ def build_text_placement_plan(
         ]
     elif chosen_layout == "left_showcase":
         title_x, title_y, title_max_w = 530, (295 if clean_sub else 285), 780
-        sub_x, sub_y = 530, 230
+        sub_x, sub_y = 530, (205 if two_line_title else 230)
+        y_col_min = 420 if two_line_title else 385
         if len(song_lines) > 7:
             left_rows, right_rows = _split_songs_into_two(song_lines)
             raw_columns = [
-                (0, 4, 125, 385, 385, 860, left_rows),
-                (1, 4, 535, 385, 385, 860, right_rows),
+                (0, 4, 125, 385, y_col_min, 860, left_rows),
+                (1, 4, 535, 385, y_col_min, 860, right_rows),
             ]
         else:
-            raw_columns = [(0, 4, 125, 760, 385, 860, list(song_lines))] if song_lines else []
+            raw_columns = [(0, 4, 125, 760, y_col_min, 860, list(song_lines))] if song_lines else []
     elif chosen_layout == "right_showcase":
-        title_x, title_y, title_max_w = 1380, (220 if clean_sub else 205), 780
-        sub_x, sub_y = 1380, 155
+        title_x, title_y, title_max_w = 1380, (230 if (clean_sub and two_line_title) else (220 if clean_sub else 205)), 780
+        sub_x, sub_y = 1380, (140 if two_line_title else 155)
+        y_col_min = 365 if two_line_title else 320
         if len(song_lines) > 8:
             left_rows, right_rows = _split_songs_into_two(song_lines)
             raw_columns = [
-                (0, 4, 975, 390, 320, 860, left_rows),
-                (1, 4, 1390, 390, 320, 860, right_rows),
+                (0, 4, 975, 390, y_col_min, 860, left_rows),
+                (1, 4, 1390, 390, y_col_min, 860, right_rows),
             ]
         else:
-            raw_columns = [(0, 4, 1020, 750, 320, 860, list(song_lines))] if song_lines else []
+            raw_columns = [(0, 4, 1020, 750, y_col_min, 860, list(song_lines))] if song_lines else []
     elif chosen_layout == "center_top_left_list":
-        title_x, title_y, title_max_w = 960, (175 if clean_sub else 155), 1020
+        title_x, title_y, title_max_w = 960, (190 if (clean_sub and two_line_title) else (175 if clean_sub else (170 if two_line_title else 155))), 1020
         sub_x, sub_y = 960, 96
+        y_col_min = 365 if two_line_title else 330
         if len(song_lines) > 8:
             left_rows, right_rows = _split_songs_into_two(song_lines)
             raw_columns = [
-                (0, 4, 125, 390, 330, 860, left_rows),
-                (1, 4, 540, 390, 330, 860, right_rows),
+                (0, 4, 125, 390, y_col_min, 860, left_rows),
+                (1, 4, 540, 390, y_col_min, 860, right_rows),
             ]
         else:
-            raw_columns = [(0, 4, 125, 760, 330, 860, list(song_lines))] if song_lines else []
+            raw_columns = [(0, 4, 125, 760, y_col_min, 860, list(song_lines))] if song_lines else []
     else:  # center_top_right_list
-        title_x, title_y, title_max_w = 960, (175 if clean_sub else 155), 1020
+        title_x, title_y, title_max_w = 960, (190 if (clean_sub and two_line_title) else (175 if clean_sub else (170 if two_line_title else 155))), 1020
         sub_x, sub_y = 960, 96
+        y_col_min = 365 if two_line_title else 330
         if len(song_lines) > 8:
             left_rows, right_rows = _split_songs_into_two(song_lines)
             raw_columns = [
-                (0, 4, 975, 390, 330, 860, left_rows),
-                (1, 4, 1390, 390, 330, 860, right_rows),
+                (0, 4, 975, 390, y_col_min, 860, left_rows),
+                (1, 4, 1390, 390, y_col_min, 860, right_rows),
             ]
         else:
-            raw_columns = [(0, 4, 1020, 760, 330, 860, list(song_lines))] if song_lines else []
+            raw_columns = [(0, 4, 1020, 760, y_col_min, 860, list(song_lines))] if song_lines else []
 
     # Title auto-fit size (randomized around balanced editorial scale, shrunk cleanly to fit box)
-    target_title = chooser.randint(84, 102)
-    if clean_title:
-        ref_w = max(1.0, measure_text_width(title_font, clean_title, 100.0))
+    if has_singer:
+        target_title = chooser.randint(56, 64) if two_line_title else chooser.randint(76, 90)
+    else:
+        target_title = chooser.randint(64, 78) if two_line_title else chooser.randint(84, 102)
+    if title_lines:
+        ref_w = max(1.0, max(measure_text_width(title_font, line, 100.0) for line in title_lines))
         max_fit_title = int(math.floor((title_max_w * 0.94) / ref_w * 100.0))
         title_size = max(40, min(target_title, max_fit_title))
     else:
         title_size = target_title
 
-    sub_size = max(24, min(36, round(title_size * 0.36)))
+    sub_size = max(24, min(32 if has_singer else 36, round(title_size * 0.36)))
     if clean_sub:
         ref_sub_w = max(1.0, measure_text_width(song_font, clean_sub, 100.0))
         sub_size = max(22, min(sub_size, int(math.floor((title_max_w * 0.72) / ref_sub_w * 100.0))))
@@ -678,8 +915,29 @@ def build_text_placement_plan(
         clipped_rows = tuple(_fit_text_ellipsis(song_font, row, song_size, max_w * 0.97) for row in rows)
         row_step = max(song_size + 10, min(round(song_size * 1.48), (y_max - y_min) // max(1, len(clipped_rows))))
         total_h = row_step * len(clipped_rows)
-        y_top = max(y_min, y_max - total_h + row_step // 2)
+        y_top = max(y_min + round(song_size * 0.60), y_max - total_h + row_step // 2)
         fitted_columns.append((col_idx, align_an, anchor_x, y_top, row_step, max_w, clipped_rows))
+
+    singer_placement: SingerPlacement | None = None
+    if singer_box is not None and singer_size is not None:
+        bx, by, bw, bh = singer_box
+        sw, sh = singer_size
+        scale = min(bw / float(sw), bh / float(sh))
+        draw_w = max(2, (int(round(sw * scale)) // 2) * 2)
+        draw_h = max(2, (int(round(sh * scale)) // 2) * 2)
+        draw_x = bx + (bw - draw_w) // 2
+        draw_y = by + bh - draw_h
+        singer_placement = SingerPlacement(
+            image_path=str(singer_image_path or ""),
+            x=draw_x,
+            y=draw_y,
+            width=draw_w,
+            height=draw_h,
+            box_x=bx,
+            box_y=by,
+            box_width=bw,
+            box_height=bh,
+        )
 
     return TextPlacementPlan(
         layout_mode=chosen_layout,
@@ -698,7 +956,51 @@ def build_text_placement_plan(
         subtitle_size=sub_size,
         song_size=song_size,
         song_columns=tuple(fitted_columns),
+        title_lines=title_lines,
+        singer_placement=singer_placement,
     )
+
+
+def compute_plan_bounding_boxes(
+    plan: TextPlacementPlan,
+) -> dict[str, list[tuple[float, float, float, float]]]:
+    """Compute exact 2D bounding rectangles for singer cutout, subtitle, title, and song rows."""
+    boxes: dict[str, list[tuple[float, float, float, float]]] = {
+        "singer": [],
+        "subtitle": [],
+        "title": [],
+        "song_rows": [],
+    }
+    if plan.singer_placement is not None:
+        sp = plan.singer_placement
+        boxes["singer"].append((float(sp.x), float(sp.y), float(sp.x + sp.width), float(sp.y + sp.height)))
+    if plan.subtitle_text:
+        sw = min(float(plan.title_max_width), measure_text_width(plan.song_font, plan.subtitle_text.upper(), plan.subtitle_size, spacing=3.0))
+        sh = plan.subtitle_size * 1.1
+        boxes["subtitle"].append(
+            (plan.subtitle_x - sw / 2.0, plan.subtitle_y - sh / 2.0, plan.subtitle_x + sw / 2.0, plan.subtitle_y + sh / 2.0)
+        )
+    active_lines = plan.title_lines or ((plan.title_text,) if plan.title_text else ())
+    if active_lines:
+        tw = min(
+            float(plan.title_max_width),
+            max(measure_text_width(plan.title_font, ln, plan.title_size, spacing=2.0) for ln in active_lines),
+        )
+        half_h = (len(active_lines) - 1) * (plan.title_size * 1.12) / 2.0 + plan.title_size * 0.56
+        boxes["title"].append(
+            (plan.title_x - tw / 2.0, plan.title_y - half_h, plan.title_x + tw / 2.0, plan.title_y + half_h)
+        )
+    for _col_idx, align_an, anchor_x, y_top, row_step, max_col_w, rows in plan.song_columns:
+        for r_idx, row_text in enumerate(rows):
+            ry = y_top + r_idx * row_step
+            rw = min(float(max_col_w), measure_text_width(plan.song_font, row_text, plan.song_size, spacing=0.4))
+            rh_half = plan.song_size * 0.54
+            if align_an == 6:
+                rx1, rx2 = anchor_x - rw, float(anchor_x)
+            else:
+                rx1, rx2 = float(anchor_x), anchor_x + rw
+            boxes["song_rows"].append((rx1, ry - rh_half, rx2, ry + rh_half))
+    return boxes
 
 
 def ass_escape_text(value: str) -> str:
@@ -731,18 +1033,25 @@ def _dialogue_line(layer: int, start: float, end: float, style: str, body: str) 
 
 
 def _title_glyph_centers(plan: TextPlacementPlan) -> list[tuple[str, float, float]]:
-    clusters = split_graphemes(plan.title_text)
-    if not clusters:
+    lines = plan.title_lines or ((plan.title_text,) if plan.title_text else ())
+    if not lines:
         return []
-    widths = [measure_grapheme_advance(plan.title_font, g, plan.title_size) for g in clusters]
-    total_w = sum(widths) + max(0, len(widths) - 1) * 2.0
-    cursor = float(plan.title_x) - total_w / 2.0
+    line_gap = plan.title_size * 1.12
+    y_start = float(plan.title_y) - (len(lines) - 1) * line_gap / 2.0
     out: list[tuple[str, float, float]] = []
-    for g, w in zip(clusters, widths):
-        cx = cursor + w / 2.0
-        if g.strip():
-            out.append((g, cx, float(plan.title_y)))
-        cursor += w + 2.0
+    for line_idx, line in enumerate(lines):
+        clusters = split_graphemes(line)
+        if not clusters:
+            continue
+        line_y = y_start + line_idx * line_gap
+        widths = [measure_grapheme_advance(plan.title_font, g, plan.title_size) for g in clusters]
+        total_w = sum(widths) + max(0, len(widths) - 1) * 2.0
+        cursor = float(plan.title_x) - total_w / 2.0
+        for g, w in zip(clusters, widths):
+            cx = cursor + w / 2.0
+            if g.strip():
+                out.append((g, cx, line_y))
+            cursor += w + 2.0
     return out
 
 
@@ -842,11 +1151,13 @@ def build_playlist_ass_script(
 
         # Title layer animations
         if plan.title_text:
-            esc_title = ass_escape_text(plan.title_text)
+            active_lines = plan.title_lines or (plan.title_text,)
+            esc_title = r"\N".join(ass_escape_text(ln) for ln in active_lines)
             tx1 = max(20, plan.title_x - plan.title_max_width // 2 - 40)
             tx2 = min(CANVAS_WIDTH - 20, plan.title_x + plan.title_max_width // 2 + 40)
-            ty1 = max(10, plan.title_y - round(plan.title_size * 0.85))
-            ty2 = min(CANVAS_HEIGHT - 10, plan.title_y + round(plan.title_size * 0.85))
+            half_title_h = round(plan.title_size * (0.88 if len(active_lines) <= 1 else 1.48))
+            ty1 = max(10, plan.title_y - half_title_h)
+            ty2 = min(CANVAS_HEIGHT - 10, plan.title_y + half_title_h)
 
             if anim == "fade_in_out":
                 events.append(
@@ -1178,11 +1489,208 @@ def _normalize_background_for_dissolve(
     return normalized
 
 
+def probe_image_dimensions(image_path: Path) -> tuple[int, int]:
+    """Return (width, height) for a PNG/WebP/JPG image via PNG IHDR fast-path or ffprobe."""
+    p = Path(image_path)
+    try:
+        header = p.read_bytes()[:24]
+        if header.startswith(b"\x89PNG\r\n\x1a\n") and len(header) >= 24:
+            w, h = struct.unpack_from(">II", header, 16)
+            if w > 0 and h > 0:
+                return w, h
+    except OSError:
+        pass
+    proc = run_owned_process(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "json", str(p),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    import json as _json
+    streams = (_json.loads(proc.stdout) or {}).get("streams") or []
+    if not streams:
+        raise ValueError(f"Không đọc được kích thước ảnh ca sĩ: {p}")
+    w = int(streams[0].get("width") or 0)
+    h = int(streams[0].get("height") or 0)
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Kích thước ảnh ca sĩ không hợp lệ: {p}")
+    return w, h
+
+
+def _color_manhattan(rgba: bytearray, off: int, rgb: tuple[int, int, int]) -> int:
+    return abs(rgba[off] - rgb[0]) + abs(rgba[off + 1] - rgb[1]) + abs(rgba[off + 2] - rgb[2])
+
+
+def prepare_singer_cutout_png(
+    raw_image_path: str | Path,
+    output_png_path: str | Path,
+) -> dict[str, object] | None:
+    """Validate/remove solid outer background on singer cutout if needed, then tight-crop RGBA PNG."""
+    check_stopped()
+    src = Path(normalize_path(str(raw_image_path)))
+    if not src.is_file():
+        return None
+    dest = Path(normalize_path(str(output_png_path)))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    orig_w, orig_h = probe_image_dimensions(src)
+    work_w = max(2, (min(960, orig_w) // 2) * 2)
+    work_h = max(2, (round(orig_h * work_w / float(orig_w)) // 2) * 2)
+
+    with tempfile.TemporaryDirectory(prefix="tv-aio-singer-") as tmp_dir:
+        work_dir = Path(tmp_dir)
+        raw_rgba_path = work_dir / "singer_raw.rgba"
+        crop_rgba_path = work_dir / "singer_crop.rgba"
+        tmp_png_path = dest.with_suffix(".tmp.png")
+        run_owned_process(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(src),
+                "-vf", f"scale={work_w}:{work_h},format=rgba",
+                "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba",
+                str(raw_rgba_path),
+            ],
+            check=True,
+        )
+        rgba = bytearray(raw_rgba_path.read_bytes())
+        expected = work_w * work_h * 4
+        if len(rgba) < expected:
+            return None
+
+        perimeter: list[tuple[int, int]] = []
+        for x in range(work_w):
+            perimeter.append((x, 0))
+            if x < work_w // 6 or x >= (work_w * 5) // 6:
+                perimeter.append((x, work_h - 1))
+        for y in range(1, work_h - 1):
+            perimeter.append((0, y))
+            perimeter.append((work_w - 1, y))
+
+        trans_count = sum(1 for px, py in perimeter if rgba[(py * work_w + px) * 4 + 3] < 32)
+        if trans_count < len(perimeter) * 0.35:
+            # Estimate dominant 1-2 quantized colors along the outer border.
+            buckets: Counter[tuple[int, int, int]] = Counter()
+            for px, py in perimeter:
+                off = (py * work_w + px) * 4
+                buckets[((rgba[off] // 16) * 16 + 8, (rgba[off + 1] // 16) * 16 + 8, (rgba[off + 2] // 16) * 16 + 8)] += 1
+            bg_palette = [col for col, _cnt in buckets.most_common(2)]
+            if not bg_palette:
+                return None
+
+            def _matches_bg(off: int) -> bool:
+                return any(_color_manhattan(rgba, off, ref_c) <= 56 for ref_c in bg_palette)
+
+            matched_border = sum(1 for px, py in perimeter if _matches_bg((py * work_w + px) * 4))
+            if matched_border < len(perimeter) * 0.55:
+                return None
+
+            visited = bytearray(work_w * work_h)
+            queue: deque[tuple[int, int]] = deque()
+            for px, py in perimeter:
+                idx = py * work_w + px
+                if not visited[idx] and _matches_bg(idx * 4):
+                    visited[idx] = 1
+                    queue.append((px, py))
+
+            bg_mask = bytearray(work_w * work_h)
+            while queue:
+                cx, cy = queue.popleft()
+                c_idx = cy * work_w + cx
+                bg_mask[c_idx] = 1
+                rgba[c_idx * 4 + 3] = 0
+                for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                    if 0 <= nx < work_w and 0 <= ny < work_h:
+                        n_idx = ny * work_w + nx
+                        if not visited[n_idx] and _matches_bg(n_idx * 4):
+                            visited[n_idx] = 1
+                            queue.append((nx, ny))
+
+            # Subtle 1px alpha feather on foreground pixels touching the removed outer background.
+            for y in range(work_h):
+                row_off = y * work_w
+                for x in range(work_w):
+                    idx = row_off + x
+                    if bg_mask[idx] or rgba[idx * 4 + 3] <= 24:
+                        continue
+                    touch_bg = (
+                        (x > 0 and bg_mask[idx - 1])
+                        or (x + 1 < work_w and bg_mask[idx + 1])
+                        or (y > 0 and bg_mask[idx - work_w])
+                        or (y + 1 < work_h and bg_mask[idx + work_w])
+                    )
+                    if touch_bg:
+                        rgba[idx * 4 + 3] = min(rgba[idx * 4 + 3], 185)
+
+        min_x, min_y = work_w, work_h
+        max_x, max_y = -1, -1
+        opaque_pixels = 0
+        for y in range(work_h):
+            row_off = y * work_w
+            for x in range(work_w):
+                a = rgba[(row_off + x) * 4 + 3]
+                if a > 24:
+                    if x < min_x:
+                        min_x = x
+                    if x > max_x:
+                        max_x = x
+                    if y < min_y:
+                        min_y = y
+                    if y > max_y:
+                        max_y = y
+                    if a > 128:
+                        opaque_pixels += 1
+
+        if max_x <= min_x or max_y <= min_y:
+            return None
+        opaque_ratio = opaque_pixels / float(work_w * work_h)
+        if opaque_ratio < 0.015 or opaque_ratio > 0.90:
+            return None
+
+        pad = 2
+        cx1 = max(0, min_x - pad)
+        cy1 = max(0, min_y - pad)
+        cx2 = min(work_w - 1, max_x + pad)
+        cy2 = min(work_h - 1, max_y + pad)
+        crop_w = ((cx2 - cx1 + 1) // 2) * 2
+        crop_h = ((cy2 - cy1 + 1) // 2) * 2
+        if crop_w < 20 or crop_h < 20:
+            return None
+
+        cropped = bytearray(crop_w * crop_h * 4)
+        stride = crop_w * 4
+        for row in range(crop_h):
+            src_start = ((cy1 + row) * work_w + cx1) * 4
+            dst_start = row * stride
+            cropped[dst_start : dst_start + stride] = rgba[src_start : src_start + stride]
+        crop_rgba_path.write_bytes(cropped)
+
+        try:
+            run_owned_process(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{crop_w}x{crop_h}",
+                    "-i", str(crop_rgba_path),
+                    "-frames:v", "1", str(tmp_png_path),
+                ],
+                check=True,
+            )
+            os.replace(tmp_png_path, dest)
+        finally:
+            try:
+                tmp_png_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return {"path": str(dest), "width": crop_w, "height": crop_h}
+
+
 def compose_master_playlist_video(
     *,
     source_video_path: str | Path,
     output_path: str | Path,
     effect_paths: Iterable[str | Path] = (),
+    singer_image_path: str | Path | None = None,
     text_overlay_enabled: bool = True,
     overlay_title: str = "",
     overlay_subtitle: str = "",
@@ -1194,8 +1702,8 @@ def compose_master_playlist_video(
     loop_transition: bool = True,
     video_bitrate: str | None = None,
     rng: random.Random | None = None,
-) -> dict[str, str]:
-    """Render a seamless 1080p master clip combining background + effects + text."""
+) -> dict[str, object]:
+    """Render a seamless 1080p master clip combining background + optional singer cutout + effects + text."""
     check_stopped()
     src_video = Path(normalize_path(str(source_video_path)))
     if not src_video.is_file():
@@ -1219,19 +1727,29 @@ def compose_master_playlist_video(
                 raise FileNotFoundError(f"Không tìm thấy file hiệu ứng: {eff_path}")
             effect_files.append(eff_path)
 
+    singer_file: Path | None = None
+    singer_dims: tuple[int, int] | None = None
+    if singer_image_path:
+        clean_singer = normalize_path(str(singer_image_path))
+        if clean_singer and Path(clean_singer).is_file():
+            singer_file = Path(clean_singer)
+            singer_dims = probe_image_dimensions(singer_file)
+
     songs = format_song_list_lines(overlay_song_list, auto_number=auto_number_songs) if text_overlay_enabled else []
     clean_title = " ".join(str(overlay_title or "").split()) if text_overlay_enabled else ""
     clean_sub = " ".join(str(overlay_subtitle or "").split()) if text_overlay_enabled else ""
     has_text = bool(text_overlay_enabled and (clean_title or clean_sub or songs))
 
     plan: TextPlacementPlan | None = None
-    if has_text:
+    if has_text or singer_dims is not None:
         plan = build_text_placement_plan(
             title=clean_title,
             subtitle=clean_sub,
             song_lines=songs,
             layout_mode=text_layout_mode,
             animation_mode=text_animation_mode,
+            singer_image_path=str(singer_file) if singer_file else "",
+            singer_size=singer_dims,
             rng=chooser,
         )
 
@@ -1271,6 +1789,26 @@ def compose_master_playlist_video(
             f"crop={CANVAS_WIDTH}:{CANVAS_HEIGHT},setsar=1,format=rgba[v0]"
         ]
         current_label = "v0"
+        input_idx = 1
+
+        if singer_file is not None and plan is not None and plan.singer_placement is not None:
+            sp = plan.singer_placement
+            inputs += ["-loop", "1", "-framerate", str(CANVAS_FPS), "-i", str(singer_file)]
+            filters.append(
+                f"[{input_idx}:v:0]fps={CANVAS_FPS},scale={sp.width}:{sp.height},setsar=1,format=rgba,split[sfg][ssh_src]"
+            )
+            filters.append(
+                "[ssh_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.42,boxblur=8:2[ssh]"
+            )
+            filters.append(
+                f"[{current_label}][ssh]overlay={sp.x + 8}:{sp.y + 10}:shortest=1:format=auto[vs_sh]"
+            )
+            filters.append(
+                f"[vs_sh][sfg]overlay={sp.x}:{sp.y}:shortest=1:format=auto[vs]"
+            )
+            current_label = "vs"
+            input_idx += 1
+
         for idx, eff in enumerate(effect_files, 1):
             info = probe_overlay_stream(eff)
             if info["is_still"]:
@@ -1281,15 +1819,16 @@ def compose_master_playlist_video(
             ov_label = f"ov{idx}"
             next_label = f"v{idx}"
             filters.append(
-                f"[{idx}:v:0]fps={CANVAS_FPS},scale={CANVAS_WIDTH}:{CANVAS_HEIGHT},setsar=1{key_filter},format=rgba[{ov_label}]"
+                f"[{input_idx}:v:0]fps={CANVAS_FPS},scale={CANVAS_WIDTH}:{CANVAS_HEIGHT},setsar=1{key_filter},format=rgba[{ov_label}]"
             )
             filters.append(
                 f"[{current_label}][{ov_label}]overlay=0:0:shortest=1:format=auto[{next_label}]"
             )
             current_label = next_label
+            input_idx += 1
 
         ass_filter = ""
-        if plan is not None:
+        if plan is not None and has_text:
             ass_path = work_dir / "overlay.ass"
             ass_script = build_playlist_ass_script(plan, duration_seconds=master_duration)
             ass_path.write_text(ass_script, encoding="utf-8-sig")
@@ -1343,4 +1882,5 @@ def compose_master_playlist_video(
         "animation_mode": plan.animation_mode if plan else "",
         "title_font": plan.title_font.family_name if plan else "",
         "song_font": plan.song_font.family_name if plan else "",
+        "singer_placed": bool(plan and plan.singer_placement),
     }

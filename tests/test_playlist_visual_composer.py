@@ -8,19 +8,26 @@ import unittest
 from pathlib import Path
 
 from src.playlist_visual_composer import (
+    CONCRETE_SINGER_TEXT_LAYOUTS,
     CONCRETE_TEXT_ANIMATIONS,
     CONCRETE_TEXT_LAYOUTS,
     EFFECT_MEDIA_EXTENSIONS,
     active_effect_folders,
     build_playlist_ass_script,
     build_text_placement_plan,
+    clean_fallback_video_title,
     compose_master_playlist_video,
+    compute_plan_bounding_boxes,
+    extract_songs_from_description,
     format_song_list_lines,
     list_folder_media,
     normalize_effect_folders,
     pick_least_used_file,
+    prepare_singer_cutout_png,
+    probe_image_dimensions,
     probe_overlay_stream,
     split_graphemes,
+    wrap_balanced_title_lines,
 )
 
 
@@ -208,6 +215,177 @@ class PlaylistVisualComposerTests(unittest.TestCase):
             self.assertEqual(video_streams[0]["height"], 1080)
             self.assertEqual(audio_streams, [])
             self.assertGreaterEqual(float(info["format"]["duration"]), 2.8)
+
+    def test_fallback_title_cleaning_balanced_wrap_and_title_only_layouts(self):
+        cleaned = clean_fallback_video_title(
+            "Sesión Íntima En Vivo - Andrés Franco 🔥 #music | Official Mix 2027 [2Uj7iu98oPo].mp3"
+        )
+        self.assertEqual(cleaned, "Sesión Íntima En Vivo - Andrés Franco")
+        self.assertEqual(
+            clean_fallback_video_title("", "ANDRES FRANCO MIX (1) [dQw4w9WgXcQ].mp3", ""),
+            "ANDRES FRANCO MIX",
+        )
+        wrapped = wrap_balanced_title_lines("Sesión Íntima En Vivo Con El Agropecuario", max_line_chars=26)
+        self.assertEqual(len(wrapped), 2)
+        self.assertEqual(" ".join(wrapped), "Sesión Íntima En Vivo Con El Agropecuario")
+
+        desc_songs = extract_songs_from_description(
+            "Intro info\n00:00 Ni Plata Ni Nada\n03:45 Mujer Traidora\n07:20 Cajón de Madera\nhttps://example.com"
+        )
+        self.assertEqual(desc_songs, ["Ni Plata Ni Nada", "Mujer Traidora", "Cajón de Madera"])
+
+        centers_y = []
+        for layout_mode in CONCRETE_TEXT_LAYOUTS:
+            plan = build_text_placement_plan(
+                title="Sesión Íntima En Vivo Con El Agropecuario",
+                subtitle="",
+                song_lines=[],
+                layout_mode=layout_mode,
+                animation_mode="wipe_lr_tb",
+                rng=random.Random(9),
+            )
+            self.assertEqual(plan.song_columns, ())
+            self.assertEqual(len(plan.title_lines), 2)
+            self.assertGreaterEqual(plan.title_size, 40)
+            centers_y.append((plan.title_x, plan.title_y))
+            script = build_playlist_ass_script(plan, duration_seconds=6.0)
+            self.assertIn(r"\N", script)
+        self.assertGreater(len(set(centers_y)), 2)
+
+    def test_all_5_singer_layouts_have_zero_bounding_box_overlaps(self):
+        def _rects_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+            return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+        songs = [f"{i:02d}. Bài hát rất hay số {i} thử nghiệm độ dài" for i in range(1, 17)]
+        for singer_dims in ((400, 800), (700, 700), (800, 500)):
+            for layout_mode in CONCRETE_SINGER_TEXT_LAYOUTS:
+                with self.subTest(singer_dims=singer_dims, layout=layout_mode):
+                    plan = build_text_placement_plan(
+                        title="Sesión Íntima En Vivo Con El Agropecuario",
+                        subtitle="PLAYLIST",
+                        song_lines=songs,
+                        layout_mode=layout_mode,
+                        animation_mode="wipe_lr_tb",
+                        singer_image_path="singer.png",
+                        singer_size=singer_dims,
+                        rng=random.Random(5),
+                    )
+                    self.assertIsNotNone(plan.singer_placement)
+                    boxes = compute_plan_bounding_boxes(plan)
+                    self.assertEqual(len(boxes["singer"]), 1)
+                    self.assertEqual(len(boxes["subtitle"]), 1)
+                    self.assertEqual(len(boxes["title"]), 1)
+                    self.assertEqual(len(boxes["song_rows"]), 16)
+                    named_rects: list[tuple[str, tuple[float, float, float, float]]] = []
+                    for kind in ("singer", "subtitle", "title", "song_rows"):
+                        for idx, rect in enumerate(boxes[kind]):
+                            named_rects.append((f"{kind}[{idx}]", rect))
+                    for i in range(len(named_rects)):
+                        for j in range(i + 1, len(named_rects)):
+                            n1, r1 = named_rects[i]
+                            n2, r2 = named_rects[j]
+                            self.assertFalse(
+                                _rects_overlap(r1, r2),
+                                f"Overlap between {n1}={r1} and {n2}={r2} in {layout_mode}",
+                            )
+
+    def test_prepare_singer_cutout_png_and_real_ffmpeg_composite(self):
+        def _write_raw_png(rgba_bytes: bytes, w: int, h: int, dest: Path) -> None:
+            raw = dest.with_suffix(".rgba")
+            raw.write_bytes(rgba_bytes)
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}", "-i", str(raw),
+                    "-frames:v", "1", str(dest),
+                ],
+                check=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w, h = 240, 300
+            # Case A: True RGBA transparent outer area + 80x200 central opaque singer silhouette
+            buf_alpha = bytearray(w * h * 4)
+            for y in range(50, 250):
+                for x in range(80, 160):
+                    off = (y * w + x) * 4
+                    buf_alpha[off : off + 4] = bytes((220, 140, 100, 255))
+            raw_a = root / "case_a.png"
+            _write_raw_png(bytes(buf_alpha), w, h, raw_a)
+            res_a = prepare_singer_cutout_png(raw_a, root / "cut_a.png")
+            self.assertIsNotNone(res_a)
+            self.assertTrue(Path(res_a["path"]).is_file())
+            self.assertLess(res_a["width"], 120)
+            self.assertLess(res_a["height"], 220)
+
+            # Case B: Opaque white outer background + dark singer silhouette with white inner shirt patch
+            buf_solid = bytearray([255, 255, 255, 255] * (w * h))
+            for y in range(40, 260):
+                for x in range(70, 170):
+                    off = (y * w + x) * 4
+                    # Dark jacket / hair
+                    col = (35, 30, 45, 255)
+                    # Interior white shirt chest patch must remain intact after flood-fill!
+                    if 100 <= y <= 145 and 100 <= x <= 140:
+                        col = (255, 255, 255, 255)
+                    buf_solid[off : off + 4] = bytes(col)
+            raw_b = root / "case_b.png"
+            _write_raw_png(bytes(buf_solid), w, h, raw_b)
+            res_b = prepare_singer_cutout_png(raw_b, root / "cut_b.png")
+            self.assertIsNotNone(res_b)
+            # Decode cut_b back to check outer corner alpha == 0 and inner white patch preserved
+            check_rgba = root / "check_b.rgba"
+            cw, ch = probe_image_dimensions(Path(res_b["path"]))
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(res_b["path"]), "-f", "rawvideo", "-pix_fmt", "rgba", str(check_rgba),
+                ],
+                check=True,
+            )
+            dec = check_rgba.read_bytes()
+            self.assertEqual(dec[3], 0)  # outer corner transparent
+            mid_off = ((ch // 2) * cw + (cw // 2)) * 4
+            self.assertGreater(dec[mid_off + 3], 200)  # center opaque
+
+            # Case C: Complex noisy gradient background -> rejected safely (returns None)
+            buf_noisy = bytearray(w * h * 4)
+            for y in range(h):
+                for x in range(w):
+                    off = (y * w + x) * 4
+                    buf_noisy[off : off + 4] = bytes(((x * 7) % 255, (y * 11) % 255, ((x + y) * 5) % 255, 255))
+            raw_c = root / "case_c.png"
+            _write_raw_png(bytes(buf_noisy), w, h, raw_c)
+            self.assertIsNone(prepare_singer_cutout_png(raw_c, root / "cut_c.png"))
+
+            # Real FFmpeg compose with singer_image_path
+            bg_mp4 = root / "bg.mp4"
+            out_mp4 = root / "composed_singer.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=0x162447:s=640x360:r=30:d=2.0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(bg_mp4),
+                ],
+                check=True,
+            )
+            render_res = compose_master_playlist_video(
+                source_video_path=bg_mp4,
+                output_path=out_mp4,
+                singer_image_path=res_a["path"],
+                overlay_title="Romantic Chill Mix",
+                overlay_subtitle="PLAYLIST",
+                overlay_song_list="\n".join(f"Song {i}" for i in range(1, 13)),
+                text_layout_mode="singer_left_right_stage",
+                text_animation_mode="wipe_lr_tb",
+                target_duration=2.0,
+                loop_transition=False,
+                rng=random.Random(3),
+            )
+            self.assertTrue(out_mp4.is_file())
+            self.assertTrue(render_res["singer_placed"])
+            self.assertEqual(render_res["layout_mode"], "singer_left_right_stage")
 
 
 if __name__ == "__main__":

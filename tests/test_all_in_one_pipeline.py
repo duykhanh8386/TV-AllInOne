@@ -185,8 +185,6 @@ class AllInOnePipelineTests(unittest.TestCase):
                 mp3_folder=str(mp3_dir),
                 source_video_folder=str(src_vids),
                 effect_folders=eff_folders,
-                overlay_title="Cứ Đi Rồi Sẽ Đến",
-                overlay_song_list="Bài 1\nBài 2",
                 flow_mode="add_audio_flow",
                 auto_seo_enabled=True,
                 start_date="2030-01-10",
@@ -770,7 +768,7 @@ class AllInOnePipelineTests(unittest.TestCase):
             storage = MemoryStorage()
             mp3_dir = _setup_mp3_folder(tmp_path, ("Song Alpha.mp3",))
             src_vids, eff_folders = _setup_source_visual_folders(tmp_path, num_effect_folders=4)
-            events = {"ref": 0, "gpt": 0, "compose": []}
+            events = {"ref": 0, "gpt": 0, "scan": 0, "compose": []}
 
             def fake_compose(**kw):
                 events["compose"].append(kw)
@@ -784,12 +782,16 @@ class AllInOnePipelineTests(unittest.TestCase):
                 reference_factory=lambda: types.SimpleNamespace(
                     find=lambda *a, **kw: (
                         events.__setitem__("ref", events["ref"] + 1),
-                        {"video_id": "r1", "title": "T", "description": "D", "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg"},
+                        {"video_id": "r1", "title": "Song Alpha SEO", "description": "D", "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg"},
                     )[1],
                     close=lambda: None,
                 ),
                 image_factory=lambda s: types.SimpleNamespace(
                     ensure_ready=lambda **kw: True,
+                    scan_thumbnail_text=lambda *a, **kw: (
+                        events.__setitem__("scan", events["scan"] + 1),
+                        {"has_thumb_text": True, "thumb_title": "Alpha Mix", "thumb_subtitle": "PLAYLIST", "thumb_songs": ["Track 1", "Track 2"], "generated_songs": []},
+                    )[1],
                     generate=lambda *a, **kw: (
                         events.__setitem__("gpt", events["gpt"] + 1),
                         (tmp_path / "g.png").write_bytes(b"I"),
@@ -807,23 +809,311 @@ class AllInOnePipelineTests(unittest.TestCase):
                 mp3_folder=str(mp3_dir),
                 source_video_folder=str(src_vids),
                 effect_folders=eff_folders,
-                overlay_title="Title V1",
-                overlay_song_list="Song 1\nSong 2",
             )
             ctrl.scan_mp3_folder()
             ctrl.start("find_seo", wait=True)
             ctrl.start("redraw_thumb", wait=True)
             ctrl.start("compose_video", wait=True)
             self.assertEqual(len(events["compose"]), 1)
+            self.assertEqual(events["compose"][0]["overlay_title"], "Alpha Mix")
             self.assertEqual(len(events["compose"][0]["effect_paths"]), 4)
 
-            # Updating Title invalidates compose_signature and re-composes without redoing SEO or ChatGPT
-            ctrl.change_settings(overlay_title="Title V2")
+            # Updating effect_folders invalidates compose_signature and re-composes without redoing SEO or ChatGPT
+            ctrl.change_settings(effect_folders=eff_folders[:2] + ["", ""])
             ctrl.start("compose_video", wait=True)
             self.assertEqual(events["ref"], 1)
+            self.assertEqual(events["scan"], 1)
             self.assertEqual(events["gpt"], 1)
             self.assertEqual(len(events["compose"]), 2)
-            self.assertEqual(events["compose"][1]["overlay_title"], "Title V2")
+            self.assertEqual(len(events["compose"][1]["effect_paths"]), 2)
+
+    def test_per_video_chatgpt_thumb_scan_ai_playlist_and_no_text_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = MemoryStorage()
+            mp3_dir = _setup_mp3_folder(
+                tmp_path,
+                ("Playlist Viet.mp3", "Title Only Thumb.mp3", "No Text Photo [2Uj7iu98oPo].mp3"),
+            )
+            src_vids, eff_folders = _setup_source_visual_folders(tmp_path, num_effect_folders=2)
+            compose_calls = []
+
+            ref_map = {
+                "Playlist Viet": {
+                    "video_id": "v1",
+                    "title": "Cứ Đi Rồi Sẽ Đến Full Playlist",
+                    "description": "VN playlist",
+                    "thumbnail": "https://img/v1.jpg",
+                },
+                "Title Only Thumb": {
+                    "video_id": "v2",
+                    "title": "Romantic Chill Acoustic",
+                    "description": "Chill acoustic",
+                    "thumbnail": "https://img/v2.jpg",
+                },
+                "No Text Photo": {
+                    "video_id": "v3",
+                    "title": "Sesión Íntima En Vivo - Andrés Franco 🔥 #music | Official Mix",
+                    "description": "Colombian popular music",
+                    "thumbnail": "https://img/v3.jpg",
+                },
+            }
+
+            class PerVideoRefBrowser:
+                def find(self, query, *, source_title="", duration_seconds=None, exclude_ids=()):
+                    return ref_map.get(query, ref_map["No Text Photo"])
+
+                def close(self):
+                    pass
+
+            class PerVideoImageGen:
+                def ensure_ready(self, **kwargs):
+                    return True
+
+                def scan_thumbnail_text(self, ref_path, *, song_title="", reference_description="", **kwargs):
+                    if "Cứ Đi Rồi Sẽ Đến" in song_title:
+                        return {
+                            "has_thumb_text": True,
+                            "thumb_title": "Cứ Đi Rồi Sẽ Đến",
+                            "thumb_subtitle": "PLAYLIST",
+                            "thumb_songs": ["Cứ đi rồi sẽ đến", "Ngày còn đôi mươi"],
+                            "generated_songs": [],
+                        }
+                    if "Romantic Chill" in song_title:
+                        return {
+                            "has_thumb_text": True,
+                            "thumb_title": "Romantic Chill",
+                            "thumb_subtitle": "",
+                            "thumb_songs": [],
+                            "generated_songs": ["Track A", "Track B", "Track C"],
+                        }
+                    return {
+                        "has_thumb_text": False,
+                        "thumb_title": "",
+                        "thumb_subtitle": "",
+                        "thumb_songs": [],
+                        "generated_songs": ["Ni Plata Ni Nada", "Mujer Traidora", "Cajón de Madera"],
+                    }
+
+                def generate(self, ref_path, prompt, ref, out_base, **kwargs):
+                    p = Path(out_base + ".png")
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"PNG")
+                    return str(p)
+
+                def close(self):
+                    pass
+
+            def fake_compose(**kw):
+                compose_calls.append(kw)
+                out = Path(kw["output_path"])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"MP4")
+                return {"video_path": str(out), "layout_mode": "split_center_top", "animation_mode": "wave"}
+
+            ctrl = AllInOnePipelineController(
+                storage=storage,
+                reference_factory=PerVideoRefBrowser,
+                image_factory=lambda s: PerVideoImageGen(),
+                compose_video_fn=fake_compose,
+                duration_probe=lambda p: 120.0,
+                download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"REF"), dst)[1],
+                normalize_thumb_fn=lambda s, d: (Path(d).write_bytes(b"JPG"), d)[1],
+                jpg_to_png_fn=lambda s, d: (Path(d).write_bytes(b"PNG"), d)[1],
+            )
+            ctrl.change_settings(
+                mp3_folder=str(mp3_dir),
+                source_video_folder=str(src_vids),
+                effect_folders=eff_folders,
+            )
+            ctrl.scan_mp3_folder()
+            ctrl.start("find_seo", wait=True)
+            ctrl.start("redraw_thumb", wait=True)
+            ctrl.start("compose_video", wait=True)
+
+            by_out = {Path(c["output_path"]).stem: c for c in compose_calls}
+            self.assertEqual(by_out["Playlist Viet"]["overlay_title"], "Cứ Đi Rồi Sẽ Đến")
+            self.assertEqual(by_out["Playlist Viet"]["overlay_subtitle"], "PLAYLIST")
+            self.assertEqual(by_out["Playlist Viet"]["overlay_song_list"], "Cứ đi rồi sẽ đến\nNgày còn đôi mươi")
+
+            self.assertEqual(by_out["Title Only Thumb"]["overlay_title"], "Romantic Chill")
+            self.assertEqual(by_out["Title Only Thumb"]["overlay_subtitle"], "PLAYLIST")
+            self.assertEqual(by_out["Title Only Thumb"]["overlay_song_list"], "Track A\nTrack B\nTrack C")
+
+            self.assertEqual(
+                by_out["No Text Photo [2Uj7iu98oPo]"]["overlay_title"],
+                "Sesión Íntima En Vivo - Andrés Franco",
+            )
+            self.assertEqual(by_out["No Text Photo [2Uj7iu98oPo]"]["overlay_subtitle"], "PLAYLIST")
+            self.assertEqual(
+                by_out["No Text Photo [2Uj7iu98oPo]"]["overlay_song_list"],
+                "Ni Plata Ni Nada\nMujer Traidora\nCajón de Madera",
+            )
+            self.assertEqual(by_out["No Text Photo [2Uj7iu98oPo]"]["text_layout_mode"], "random")
+            self.assertEqual(by_out["No Text Photo [2Uj7iu98oPo]"]["text_animation_mode"], "random")
+
+            # Verify sidecar cache persists across a fresh controller without storage
+            sidecar = mp3_dir / "all_in_one_images" / "No Text Photo [2Uj7iu98oPo].thumb_text.json"
+            self.assertTrue(sidecar.is_file())
+            ctrl_fresh = AllInOnePipelineController(storage=MemoryStorage())
+            ctrl_fresh.change_settings(mp3_folder=str(mp3_dir))
+            rescanned = ctrl_fresh.scan_mp3_folder()
+            no_text_rec = next(it for it in rescanned if "No Text Photo" in it["stem"])
+            self.assertEqual(
+                no_text_rec["scanned_thumb_text"]["generated_songs"],
+                ["Ni Plata Ni Nada", "Mujer Traidora", "Cajón de Madera"],
+            )
+
+    def test_chatgpt_seo_generation_and_singer_cutout_end_to_end(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = MemoryStorage()
+            mp3_dir = _setup_mp3_folder(tmp_path, ("Cu Di Roi Se Den.mp3", "Empty Landscape.mp3"))
+            src_vids, _ = _setup_source_visual_folders(tmp_path, num_effect_folders=0)
+            events = {"seo_prompts": [], "cutouts": [], "compose": [], "published": []}
+
+            # Real 200x260 RGBA singer cutout PNG so prepare_singer_cutout_png exercises real crop/validation
+            raw_singer_png = tmp_path / "fixture_singer.png"
+            raw_rgba = tmp_path / "fixture_singer.rgba"
+            buf = bytearray(200 * 260 * 4)
+            for y in range(40, 220):
+                for x in range(60, 140):
+                    off = (y * 200 + x) * 4
+                    buf[off : off + 4] = bytes((180, 120, 90, 255))
+            raw_rgba.write_bytes(buf)
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "200x260", "-i", str(raw_rgba),
+                    "-frames:v", "1", str(raw_singer_png),
+                ],
+                check=True,
+            )
+
+            class FullGptImageGen:
+                def ensure_ready(self, **kwargs):
+                    return True
+
+                def scan_thumbnail_text(self, ref_path, *, song_title="", **kwargs):
+                    if "Empty Landscape" in song_title:
+                        return {
+                            "has_thumb_text": False,
+                            "has_person": False,
+                            "thumb_title": "",
+                            "thumb_subtitle": "",
+                            "thumb_songs": [],
+                            "generated_songs": ["Track 1", "Track 2"],
+                        }
+                    return {
+                        "has_thumb_text": True,
+                        "has_person": True,
+                        "thumb_title": "Cứ Đi Rồi Sẽ Đến",
+                        "thumb_subtitle": "PLAYLIST",
+                        "thumb_songs": ["Cứ đi rồi sẽ đến", "Tìm em"],
+                        "generated_songs": [],
+                    }
+
+                def generate(self, ref_path, prompt, ref, out_base, **kwargs):
+                    p = Path(out_base + ".png")
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"PNG_REDRAWN")
+                    return str(p)
+
+                def generate_seo_metadata(self, mp3_name, *, seo_prompt="", reference_title="", **kwargs):
+                    events["seo_prompts"].append((mp3_name, seo_prompt, reference_title))
+                    stem_name = Path(mp3_name).stem
+                    return {
+                        "title": f"NEW CTR SEO: {stem_name}",
+                        "description": f"SEO Desc for {stem_name} #music #playlist",
+                    }
+
+                def extract_singer_cutout(self, thumb_img, destination, **kwargs):
+                    events["cutouts"].append(str(thumb_img))
+                    dest = Path(destination).with_suffix(".png")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(raw_singer_png.read_bytes())
+                    return str(dest)
+
+                def close(self):
+                    pass
+
+            class CapturingThumbBrowser:
+                def publish(self, channel_id, video_id, thumb_path, reference, publish_at, **kwargs):
+                    events["published"].append(
+                        {"video_id": video_id, "title": reference["title"], "description": reference["description"]}
+                    )
+                    return {"verified": True, "playlist_id": "PL_SEO"}
+
+            fake_upload = types.SimpleNamespace(
+                upload=lambda **kw: {"frontend_upload_id": "f1", "scotty_resource_id": "s1"},
+                create_video=lambda **kw: f"vid_{len(events['published']) + 1}_{kw['title'][:6]}",
+                get_processing_status=lambda cid, vid: VideoProcessingResult(state=VideoProcessingState.PROCESSED),
+                _get_video_info=lambda **kw: types.SimpleNamespace(id=kw["video_id"], duration_ms=90000, audio_language="en"),
+            )
+
+            ctrl = AllInOnePipelineController(
+                storage=storage,
+                reference_factory=lambda: types.SimpleNamespace(
+                    find=lambda q, **kw: {
+                        "video_id": "ref_" + q[:5],
+                        "title": f"Old Ref Title ({q})",
+                        "description": f"Old Ref Description ({q})",
+                        "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg",
+                    },
+                    close=lambda: None,
+                ),
+                image_factory=lambda s: FullGptImageGen(),
+                compose_video_fn=lambda **kw: (
+                    events["compose"].append(kw),
+                    Path(kw["output_path"]).parent.mkdir(parents=True, exist_ok=True),
+                    Path(kw["output_path"]).write_bytes(b"COMPOSED"),
+                    {"video_path": str(kw["output_path"]), "layout_mode": "singer_left_right_stage", "animation_mode": "wave"},
+                )[3],
+                thumbnail_factory=CapturingThumbBrowser,
+                upload_module=fake_upload,
+                audio_module=types.SimpleNamespace(add=lambda **kw: 200, get_original_audio_language=lambda v, c: "en"),
+                list_module=types.SimpleNamespace(list_all_videos=lambda cid, **kw: ([], None)),
+                channel_lookup=lambda cid: _make_channel(cid),
+                duration_probe=lambda p: 90.0,
+                download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"REF"), dst)[1],
+                normalize_thumb_fn=lambda s, d: (Path(d).write_bytes(b"JPG"), d)[1],
+                jpg_to_png_fn=lambda s, d: (Path(d).write_bytes(b"PNG"), d)[1],
+                intermittent_audio_fn=lambda **kw: (Path(kw["audio_out"]).write_bytes(b"AUD"), 90.0)[1],
+                mux_fn=lambda **kw: Path(kw["video_out"]).write_bytes(b"FINAL"),
+                multiply_audio_fn=lambda **kw: Path(kw["output_file"]).write_bytes(b"X"),
+                processing_poll_interval=0.0,
+            )
+            with patch.object(aio_mod, "register_audio_recovery", return_value=True):
+                ctrl.change_settings(
+                    channel_id="UC_TEST_CHANNEL_00000001",
+                    mp3_folder=str(mp3_dir),
+                    source_video_folder=str(src_vids),
+                    seo_prompt='"{mp3_name}" viết 1 title và 1 mô tả mới tối ưu SEO & CTR',
+                    flow_mode="add_audio_flow",
+                    auto_seo_enabled=True,
+                    start_date="2030-01-12",
+                    hour="18:00",
+                )
+                ctrl.scan_mp3_folder()
+                ctrl.start("full", wait=True)
+
+            # 1) New SEO Title & Description generated per MP3 and used instead of Old Ref Title/Description
+            self.assertEqual(len(events["seo_prompts"]), 2)
+            pub_titles = {p["title"]: p["description"] for p in events["published"]}
+            self.assertIn("NEW CTR SEO: Cu Di Roi Se Den", pub_titles)
+            self.assertIn("NEW CTR SEO: Empty Landscape", pub_titles)
+            for pub in events["published"]:
+                self.assertNotIn("Old Ref Title", pub["title"])
+                self.assertNotIn("Old Ref Description", pub["description"])
+
+            # 2) Singer cutout extracted ONLY for thumbnail with has_person=True, and passed into compose_video_fn
+            self.assertEqual(len(events["cutouts"]), 1)
+            by_stem = {Path(c["output_path"]).stem: c for c in events["compose"]}
+            singer_png = by_stem["Cu Di Roi Se Den"]["singer_image_path"]
+            self.assertTrue(singer_png and Path(singer_png).is_file())
+            self.assertIsNone(by_stem["Empty Landscape"]["singer_image_path"])
 
 
 if __name__ == "__main__":

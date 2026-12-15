@@ -35,16 +35,17 @@ from src.module.upload_video_module import (
 )
 from src.music_assignment import build_balanced_music_plan
 from src.paths import get_data_dir
-from src.phoma_image_generator import PhomaImageGenerator
+from src.phoma_image_generator import DEFAULT_SEO_PROMPT, PhomaImageGenerator
 from src.playlist_visual_composer import (
     EFFECT_MEDIA_EXTENSIONS,
-    TEXT_ANIMATION_MODES,
-    TEXT_LAYOUT_MODES,
     active_effect_folders,
+    clean_fallback_video_title,
     compose_master_playlist_video,
+    extract_songs_from_description,
     list_folder_media,
     normalize_effect_folders,
     pick_least_used_file,
+    prepare_singer_cutout_png,
 )
 from src.publishing_browser import (
     ChatGPTSessionNeedsAction,
@@ -134,32 +135,112 @@ def default_pipeline_settings() -> dict[str, Any]:
         "loop_transition": True,
         "audio_languages": "en",
         "image_prompt": DEFAULT_IMAGE_PROMPT,
+        "seo_prompt": DEFAULT_SEO_PROMPT,
         "image_model": "gpt-image-2",
         "image_cleanup": False,
         "effect_folders": ["", "", "", ""],
-        "text_overlay_enabled": True,
-        "overlay_title": "",
-        "overlay_subtitle": "",
-        "overlay_song_list": "",
-        "auto_number_songs": True,
-        "text_layout_mode": "random",
-        "text_animation_mode": "random",
         "start_date": (datetime.now(VIETNAM_TIMEZONE).date() + timedelta(days=1)).isoformat(),
         "hour": "18:00",
     }
 
 
-def _compose_signature(settings: dict[str, Any]) -> str:
+def thumb_text_cache_path(img_dir: Path, stem: str) -> Path:
+    """Return JSON sidecar path storing ChatGPT-scanned thumb text & playlist for one track."""
+    return img_dir / f"{stem}.thumb_text.json"
+
+
+def seo_meta_cache_path(img_dir: Path, stem: str) -> Path:
+    """Return JSON sidecar path storing ChatGPT-generated SEO title & description."""
+    return img_dir / f"{stem}.seo_meta.json"
+
+
+def singer_cutout_cache_path(img_dir: Path, stem: str) -> Path:
+    """Return PNG sidecar path storing transparent-background singer cutout for one track."""
+    return img_dir / f"{stem}.singer.png"
+
+
+def singer_meta_cache_path(img_dir: Path, stem: str) -> Path:
+    """Return JSON sidecar path recording whether singer cutout extraction already ran."""
+    return img_dir / f"{stem}.singer_meta.json"
+
+
+def _seo_prompt_signature(settings: dict[str, Any], item: dict[str, Any]) -> str:
+    payload = {
+        "seo_prompt": str(settings.get("seo_prompt") or DEFAULT_SEO_PROMPT).strip(),
+        "mp3_name": str(item.get("mp3_name") or item.get("stem") or ""),
+    }
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def resolve_item_overlay_text(item: dict[str, Any]) -> dict[str, Any]:
+    """Resolve per-video overlay title, subtitle, and song list from thumb scan or fallbacks."""
+    ref = item.get("reference") or {}
+    fallback_title = clean_fallback_video_title(
+        str(ref.get("title") or ""),
+        str(item.get("mp3_name") or ""),
+        str(item.get("stem") or ""),
+    )
+    scanned = item.get("scanned_thumb_text")
+    if isinstance(scanned, dict):
+        has_thumb_text = bool(scanned.get("has_thumb_text"))
+        thumb_title = " ".join(str(scanned.get("thumb_title") or "").split())
+        thumb_sub = " ".join(str(scanned.get("thumb_subtitle") or "").split())
+        thumb_songs = [str(s).strip() for s in (scanned.get("thumb_songs") or []) if str(s).strip()]
+        gen_songs = [str(s).strip() for s in (scanned.get("generated_songs") or []) if str(s).strip()]
+        title = thumb_title if (has_thumb_text and thumb_title) else fallback_title
+        songs = thumb_songs if thumb_songs else gen_songs
+        playlist_source = "thumb" if thumb_songs else ("gpt" if gen_songs else "none")
+        subtitle = thumb_sub if (has_thumb_text and thumb_sub) else ("PLAYLIST" if songs else "")
+        if subtitle.casefold() == title.casefold():
+            subtitle = ""
+        return {
+            "title": title,
+            "subtitle": subtitle,
+            "songs": songs,
+            "title_source": "thumb" if (has_thumb_text and thumb_title) else "song_title",
+            "playlist_source": playlist_source,
+        }
+
+    desc_songs = extract_songs_from_description(str(ref.get("description") or ""))
+    return {
+        "title": fallback_title,
+        "subtitle": "PLAYLIST" if desc_songs else "",
+        "songs": desc_songs,
+        "title_source": "song_title",
+        "playlist_source": "desc" if desc_songs else "none",
+    }
+
+
+def summarize_resolved_overlay(resolved: dict[str, Any]) -> str:
+    """Return a concise UI table summary for a video's resolved title & playlist."""
+    songs = resolved.get("songs") or []
+    title_source = resolved.get("title_source") or "song_title"
+    playlist_source = resolved.get("playlist_source") or "none"
+    title = str(resolved.get("title") or "").strip()
+    if title_source == "thumb" and playlist_source == "thumb":
+        return f"Thumb + List gốc ({len(songs)} bài)"
+    if title_source == "thumb" and playlist_source == "gpt":
+        return f"Thumb + List GPT ({len(songs)} bài)"
+    if playlist_source == "gpt":
+        return f"Tên nhạc + List GPT ({len(songs)} bài)"
+    if songs:
+        return f"Tên nhạc + List ({len(songs)} bài)"
+    prefix = "Thumb" if title_source == "thumb" else "Tên nhạc"
+    return f"{prefix}: {title[:26]}" if title else prefix
+
+
+def _compose_signature(settings: dict[str, Any], item: dict[str, Any] | None = None) -> str:
+    it = item or {}
+    resolved = resolve_item_overlay_text(it)
+    singer_path = str(it.get("singer_cutout_path") or "")
+    has_singer = bool(singer_path and Path(singer_path).is_file())
     payload = {
         "source_video_folder": normalize_path(str(settings.get("source_video_folder") or "")),
         "effect_folders": active_effect_folders(settings.get("effect_folders")),
-        "text_overlay_enabled": bool(settings.get("text_overlay_enabled", True)),
-        "overlay_title": " ".join(str(settings.get("overlay_title") or "").split()),
-        "overlay_subtitle": " ".join(str(settings.get("overlay_subtitle") or "").split()),
-        "overlay_song_list": str(settings.get("overlay_song_list") or "").strip(),
-        "auto_number_songs": bool(settings.get("auto_number_songs", True)),
-        "text_layout_mode": str(settings.get("text_layout_mode") or "random"),
-        "text_animation_mode": str(settings.get("text_animation_mode") or "random"),
+        "overlay_title": resolved["title"],
+        "overlay_subtitle": resolved["subtitle"],
+        "overlay_songs": resolved["songs"],
+        "has_singer_cutout": has_singer,
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -266,6 +347,19 @@ def _build_item_record(
         "selected": bool(prev.get("selected", True)),
         "reference": dict(prev.get("reference") or {}),
         "reference_image_path": str(prev.get("reference_image_path") or ""),
+        "scanned_thumb_text": (
+            copy.deepcopy(prev.get("scanned_thumb_text"))
+            if isinstance(prev.get("scanned_thumb_text"), dict)
+            else None
+        ),
+        "generated_seo": (
+            copy.deepcopy(prev.get("generated_seo"))
+            if isinstance(prev.get("generated_seo"), dict)
+            else None
+        ),
+        "singer_cutout_path": str(prev.get("singer_cutout_path") or ""),
+        "singer_cutout_checked": bool(prev.get("singer_cutout_checked", False)),
+        "overlay_summary": str(prev.get("overlay_summary") or ""),
         "image_path": str(prev.get("image_path") or ""),
         "studio_thumbnail_path": str(prev.get("studio_thumbnail_path") or ""),
         "video_path": str(prev.get("video_path") or ""),
@@ -503,10 +597,6 @@ class AllInOnePipelineController:
         self.settings["effect_folders"] = normalize_effect_folders(
             self.settings.get("effect_folders"), min_slots=4
         )
-        if self.settings.get("text_layout_mode") not in TEXT_LAYOUT_MODES:
-            self.settings["text_layout_mode"] = "random"
-        if self.settings.get("text_animation_mode") not in TEXT_ANIMATION_MODES:
-            self.settings["text_animation_mode"] = "random"
         self.items: list[dict[str, Any]] = [
             _build_item_record(Path(it["mp3_path"]), it)
             for it in (saved.get("items") or [])
@@ -516,7 +606,7 @@ class AllInOnePipelineController:
         self.logs: list[dict[str, str]] = []
         self.message = str(
             saved.get("message")
-            or "Chọn kênh, nạp Folder MP3, Folder Video có sẵn và cấu hình chữ / hiệu ứng."
+            or "Chọn kênh, nạp Folder MP3, Folder Video có sẵn và Folder hiệu ứng Random."
         )
         self.busy = False
         self.revision = 0
@@ -555,6 +645,9 @@ class AllInOnePipelineController:
                         "video_path": it["video_path"],
                         "video_id": it["video_id"],
                         "reference": it["reference"],
+                        "scanned_thumb_text": it.get("scanned_thumb_text"),
+                        "generated_seo": it.get("generated_seo"),
+                        "singer_cutout_path": it.get("singer_cutout_path"),
                     }
                     for it in self.items
                 ],
@@ -619,10 +712,6 @@ class AllInOnePipelineController:
                 raise ValueError(f"Cấu hình không hợp lệ: {sorted(unknown)}")
             if "flow_mode" in changes and changes["flow_mode"] not in FLOW_MODES:
                 raise ValueError("Chế độ quy trình phải là add_audio_flow hoặc delete_back_flow.")
-            if "text_layout_mode" in changes and changes["text_layout_mode"] not in TEXT_LAYOUT_MODES:
-                raise ValueError("Kiểu bố cục chữ không hợp lệ.")
-            if "text_animation_mode" in changes and changes["text_animation_mode"] not in TEXT_ANIMATION_MODES:
-                raise ValueError("Kiểu hiệu ứng chữ không hợp lệ.")
             updated = dict(changes)
             if "effect_folders" in updated:
                 updated["effect_folders"] = normalize_effect_folders(
@@ -695,10 +784,35 @@ class AllInOnePipelineController:
                 prev = existing_by_path.get(resolved_key) or existing_by_stem.get(mp3.stem.casefold())
                 rec = _build_item_record(mp3, prev)
 
-                # Detect existing PNG/JPG/MP4 matching exact stem if on disk
+                # Detect existing PNG/JPG/MP4/sidecars matching exact stem if on disk
                 candidate_png = img_dir / f"{mp3.stem}.png"
                 candidate_jpg = img_dir / f"{mp3.stem}.jpg"
+                candidate_scan = thumb_text_cache_path(img_dir, mp3.stem)
+                candidate_seo = seo_meta_cache_path(img_dir, mp3.stem)
+                candidate_singer = singer_cutout_cache_path(img_dir, mp3.stem)
+                candidate_singer_meta = singer_meta_cache_path(img_dir, mp3.stem)
                 candidate_mp4 = vid_dir / f"{mp3.stem}.mp4"
+                if not isinstance(rec.get("scanned_thumb_text"), dict) and candidate_scan.is_file():
+                    try:
+                        loaded_scan = json.loads(candidate_scan.read_text(encoding="utf-8"))
+                        if isinstance(loaded_scan, dict):
+                            rec["scanned_thumb_text"] = loaded_scan
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                if not isinstance(rec.get("generated_seo"), dict) and candidate_seo.is_file():
+                    try:
+                        loaded_seo = json.loads(candidate_seo.read_text(encoding="utf-8"))
+                        if isinstance(loaded_seo, dict):
+                            rec["generated_seo"] = loaded_seo
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                if (not rec.get("singer_cutout_path") or not Path(rec["singer_cutout_path"]).is_file()) and candidate_singer.is_file():
+                    rec["singer_cutout_path"] = str(candidate_singer)
+                    rec["singer_cutout_checked"] = True
+                elif not rec.get("singer_cutout_checked") and candidate_singer_meta.is_file():
+                    rec["singer_cutout_checked"] = True
+                if isinstance(rec.get("scanned_thumb_text"), dict) or (rec.get("reference") or {}).get("title"):
+                    rec["overlay_summary"] = summarize_resolved_overlay(resolve_item_overlay_text(rec))
                 if not rec["image_path"] and candidate_png.is_file():
                     rec["image_path"] = str(candidate_png)
                 if not rec["studio_thumbnail_path"] and candidate_jpg.is_file():
@@ -710,7 +824,7 @@ class AllInOnePipelineController:
                 if (
                     rec["video_path"]
                     and Path(rec["video_path"]).is_file()
-                    and rec.get("compose_signature") == _compose_signature(self.settings)
+                    and rec.get("compose_signature") == _compose_signature(self.settings, rec)
                 ):
                     rec["steps"]["compose_video"] = "successful"
                 scanned.append(rec)
@@ -777,12 +891,155 @@ class AllInOnePipelineController:
             source_title=mp3_path.name,
             duration_seconds=dur if dur > 0 else None,
         )
+        preview_summary = summarize_resolved_overlay(resolve_item_overlay_text({**item, "reference": found}))
         self._checkpoint_item(
             item,
             reference=found,
             mp3_duration=dur,
+            overlay_summary=preview_summary,
             steps={"find_seo": "successful"},
             detail=f"SEO: {found.get('title', '')[:60]}",
+        )
+
+    def _ensure_generated_seo(
+        self,
+        item: dict[str, Any],
+        settings: dict[str, Any],
+        image_gen: Any,
+        img_dir: Path,
+    ) -> None:
+        stem = item["stem"]
+        sig = _seo_prompt_signature(settings, item)
+        seo_cache = seo_meta_cache_path(img_dir, stem)
+        cur_seo = item.get("generated_seo")
+        if isinstance(cur_seo, dict) and cur_seo.get("title") and cur_seo.get("prompt_signature") == sig:
+            return
+        if seo_cache.is_file():
+            try:
+                cached = json.loads(seo_cache.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and cached.get("title") and cached.get("prompt_signature") == sig:
+                    self._checkpoint_item(item, generated_seo=cached)
+                    return
+            except (OSError, json.JSONDecodeError):
+                pass
+        if image_gen is None or not hasattr(image_gen, "generate_seo_metadata"):
+            return
+
+        ref = item.get("reference") or {}
+        resolved = resolve_item_overlay_text(item)
+        try:
+            seo_data = image_gen.generate_seo_metadata(
+                str(item.get("mp3_name") or stem),
+                seo_prompt=str(settings.get("seo_prompt") or DEFAULT_SEO_PROMPT),
+                reference_title=str(ref.get("title") or ""),
+                playlist_songs=resolved.get("songs") or [],
+                model=settings["image_model"],
+                cleanup=True,
+                on_state=lambda _st, msg: self._push_log(f"ChatGPT ({stem}): {msg}"),
+                on_progress=lambda msg: self._push_log(f"ChatGPT SEO ({stem}): {msg}"),
+            )
+        except (TaskStopped, ChatGPTSessionNeedsAction):
+            raise
+        except Exception as exc:
+            self._push_log(
+                f"ChatGPT SEO ({stem}): Không tạo được SEO mới ({exc}) → giữ metadata tham chiếu.",
+                "warning",
+            )
+            return
+
+        payload = {
+            "title": str(seo_data.get("title") or "").strip(),
+            "description": str(seo_data.get("description") or "").strip(),
+            "prompt_signature": sig,
+        }
+        if not payload["title"]:
+            return
+        try:
+            img_dir.mkdir(parents=True, exist_ok=True)
+            tmp_seo = seo_cache.with_suffix(".tmp")
+            tmp_seo.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_seo, seo_cache)
+        except OSError:
+            pass
+        self._checkpoint_item(item, generated_seo=payload)
+        self._push_log(f"SEO GPT ({stem}): {payload['title']}")
+
+    def _ensure_singer_cutout(
+        self,
+        item: dict[str, Any],
+        settings: dict[str, Any],
+        image_gen: Any,
+        img_dir: Path,
+        thumb_source_path: Path,
+    ) -> None:
+        stem = item["stem"]
+        cur_cutout = Path(item.get("singer_cutout_path") or "")
+        cached_cutout = singer_cutout_cache_path(img_dir, stem)
+        if item.get("singer_cutout_path") and cur_cutout.is_file():
+            if not item.get("singer_cutout_checked"):
+                self._checkpoint_item(item, singer_cutout_checked=True)
+            return
+        if cached_cutout.is_file():
+            self._checkpoint_item(item, singer_cutout_path=str(cached_cutout), singer_cutout_checked=True)
+            return
+        meta_cache = singer_meta_cache_path(img_dir, stem)
+        if item.get("singer_cutout_checked"):
+            return
+        if meta_cache.is_file():
+            self._checkpoint_item(item, singer_cutout_checked=True)
+            return
+        if image_gen is None or not hasattr(image_gen, "extract_singer_cutout") or not thumb_source_path.is_file():
+            return
+
+        has_person = (item.get("scanned_thumb_text") or {}).get("has_person", True)
+        if has_person is False:
+            try:
+                meta_cache.write_text(json.dumps({"has_singer": False, "reason": "no_person_in_thumb"}, indent=2), encoding="utf-8")
+            except OSError:
+                pass
+            self._checkpoint_item(item, singer_cutout_path="", singer_cutout_checked=True)
+            self._push_log(f"Tách Ca sĩ ({stem}): Thumbnail không có ca sĩ/nhân vật; bỏ qua tách phông.")
+            return
+
+        ref_dir = img_dir / "_reference"
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        raw_cutout_dest = str(ref_dir / f"{stem}.singer_raw")
+        self._checkpoint_item(item, detail="Đang nhờ ChatGPT tách ca sĩ xóa nền từ thumbnail mới…")
+        try:
+            raw_cutout = image_gen.extract_singer_cutout(
+                str(thumb_source_path),
+                raw_cutout_dest,
+                model=settings["image_model"],
+                cleanup=bool(settings.get("image_cleanup", False)),
+                on_state=lambda _st, msg: self._push_log(f"ChatGPT ({stem}): {msg}"),
+                on_progress=lambda msg: self._push_log(f"Tách Ca sĩ ({stem}): {msg}"),
+            )
+            prepared = prepare_singer_cutout_png(raw_cutout, cached_cutout)
+        except (TaskStopped, ChatGPTSessionNeedsAction):
+            raise
+        except Exception as exc:
+            self._push_log(f"Tách Ca sĩ ({stem}): Không tách được ảnh ca sĩ ({exc}); vẫn giữ nền & chữ.", "warning")
+            return
+
+        if prepared is None:
+            try:
+                meta_cache.write_text(json.dumps({"has_singer": False, "reason": "background_not_transparent"}, indent=2), encoding="utf-8")
+            except OSError:
+                pass
+            self._checkpoint_item(item, singer_cutout_path="", singer_cutout_checked=True)
+            self._push_log(f"Tách Ca sĩ ({stem}): Ảnh trả về chưa tách sạch phông nền; bỏ qua chèn ca sĩ.", "warning")
+            return
+
+        try:
+            meta_cache.write_text(
+                json.dumps({"has_singer": True, "width": prepared["width"], "height": prepared["height"]}, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        self._checkpoint_item(item, singer_cutout_path=str(prepared["path"]), singer_cutout_checked=True)
+        self._push_log(
+            f"Tách Ca sĩ ({stem}): Đã lưu PNG xóa nền ({prepared['width']}x{prepared['height']})."
         )
 
     def _stage_redraw_thumb(
@@ -794,57 +1051,160 @@ class AllInOnePipelineController:
     ) -> None:
         existing_img = Path(item.get("image_path") or "")
         existing_thumb = Path(item.get("studio_thumbnail_path") or "")
-        if (
+        thumb_ready = bool(
             item["steps"].get("redraw_thumb") == "successful"
             and item.get("image_path")
             and item.get("studio_thumbnail_path")
             and existing_img.is_file()
             and existing_thumb.is_file()
-        ):
-            return
+        )
+        scan_ready = isinstance(item.get("scanned_thumb_text"), dict)
         ref = item.get("reference") or {}
-        if not ref.get("thumbnail"):
+        existing_ref_path = Path(item.get("reference_image_path") or "")
+        can_scan = hasattr(image_gen, "scan_thumbnail_text") and bool(
+            ref.get("thumbnail") or (item.get("reference_image_path") and existing_ref_path.is_file())
+        )
+        seo_sig = _seo_prompt_signature(settings, item)
+        seo_ready = bool(
+            not hasattr(image_gen, "generate_seo_metadata")
+            or (
+                isinstance(item.get("generated_seo"), dict)
+                and item["generated_seo"].get("title")
+                and item["generated_seo"].get("prompt_signature") == seo_sig
+            )
+        )
+        singer_ready = bool(
+            not hasattr(image_gen, "extract_singer_cutout")
+            or item.get("singer_cutout_checked")
+            or (item.get("singer_cutout_path") and Path(item["singer_cutout_path"]).is_file())
+            or singer_cutout_cache_path(img_dir, item["stem"]).is_file()
+        )
+        if thumb_ready and (scan_ready or not can_scan) and seo_ready and singer_ready:
+            return
+        if not thumb_ready and not ref.get("thumbnail") and not (item.get("reference_image_path") and existing_ref_path.is_file()):
             raise ValueError("Chưa có thumbnail tham chiếu từ bước Tìm SEO.")
 
-        self._checkpoint_item(
-            item,
-            status="processing",
-            steps={"redraw_thumb": "processing"},
-            detail="Đang tải thumbnail gốc & vẽ lại bằng ChatGPT…",
-        )
+        stem = item["stem"]
         img_dir.mkdir(parents=True, exist_ok=True)
         ref_dir = img_dir / "_reference"
         ref_dir.mkdir(parents=True, exist_ok=True)
-        stem = item["stem"]
         ref_jpg = str(ref_dir / f"{stem}.reference.jpg")
         gen_base = str(ref_dir / f"{stem}.generated")
         studio_jpg = img_dir / f"{stem}.jpg"
         muse_png = img_dir / f"{stem}.png"
+        scan_cache = thumb_text_cache_path(img_dir, stem)
 
-        downloaded_ref = self.download_ref_fn(ref["thumbnail"], ref_jpg)
-        image_gen.ensure_ready(
-            wait_for_user=True,
-            allow_image_result=True,
-            on_state=lambda _st, msg: self._push_log(f"ChatGPT ({stem}): {msg}"),
-        )
-        raw_generated = image_gen.generate(
-            downloaded_ref,
-            settings["image_prompt"],
-            ref,
-            gen_base,
-            on_progress=lambda msg: self._push_log(f"ChatGPT ({stem}): {msg}"),
-            model=settings["image_model"],
-            cleanup=bool(settings.get("image_cleanup", False)),
-        )
-        norm_jpg = Path(self.normalize_thumb_fn(raw_generated, str(studio_jpg)))
-        png_out = Path(self.jpg_to_png_fn(norm_jpg, muse_png))
+        if not scan_ready and scan_cache.is_file():
+            try:
+                loaded_scan = json.loads(scan_cache.read_text(encoding="utf-8"))
+                if isinstance(loaded_scan, dict):
+                    resolved_preview = resolve_item_overlay_text({**item, "scanned_thumb_text": loaded_scan})
+                    self._checkpoint_item(
+                        item,
+                        scanned_thumb_text=loaded_scan,
+                        overlay_summary=summarize_resolved_overlay(resolved_preview),
+                    )
+                    scan_ready = True
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        downloaded_ref = ""
+        if item.get("reference_image_path") and existing_ref_path.is_file():
+            downloaded_ref = str(existing_ref_path)
+        elif not thumb_ready or (not scan_ready and can_scan):
+            self._checkpoint_item(
+                item,
+                status="processing",
+                steps={"redraw_thumb": "processing"},
+                detail="Đang tải thumbnail gốc & quét chữ bằng ChatGPT…",
+            )
+            downloaded_ref = self.download_ref_fn(ref["thumbnail"], ref_jpg)
+            self._checkpoint_item(item, reference_image_path=str(downloaded_ref))
+
+        if not scan_ready and downloaded_ref and hasattr(image_gen, "scan_thumbnail_text"):
+            song_title_hint = str(ref.get("title") or "").strip() or clean_fallback_video_title(
+                "", str(item.get("mp3_name") or ""), stem
+            )
+            self._checkpoint_item(
+                item,
+                status="processing",
+                detail="Đang nhờ ChatGPT quét chữ & tạo playlist từ thumbnail gốc…",
+            )
+            try:
+                scanned = image_gen.scan_thumbnail_text(
+                    downloaded_ref,
+                    song_title=song_title_hint,
+                    reference_description=str(ref.get("description") or ""),
+                    model=settings["image_model"],
+                    cleanup=True,
+                    on_state=lambda _st, msg: self._push_log(f"ChatGPT ({stem}): {msg}"),
+                    on_progress=lambda msg: self._push_log(f"ChatGPT ({stem}): {msg}"),
+                )
+            except (TaskStopped, ChatGPTSessionNeedsAction):
+                raise
+            except Exception as exc:
+                self._push_log(
+                    f"ChatGPT ({stem}): Không quét được chữ trên thumb ({exc}) → tự gán tiêu đề nhạc.",
+                    "warning",
+                )
+                scanned = {
+                    "has_thumb_text": False,
+                    "has_person": True,
+                    "thumb_title": "",
+                    "thumb_subtitle": "",
+                    "thumb_songs": [],
+                    "generated_songs": [],
+                    "scan_fallback": True,
+                }
+            try:
+                tmp_scan = scan_cache.with_suffix(".tmp")
+                tmp_scan.write_text(json.dumps(scanned, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp_scan, scan_cache)
+            except OSError:
+                pass
+            resolved_preview = resolve_item_overlay_text({**item, "scanned_thumb_text": scanned})
+            summary = summarize_resolved_overlay(resolved_preview)
+            self._checkpoint_item(
+                item,
+                scanned_thumb_text=scanned,
+                overlay_summary=summary,
+            )
+            self._push_log(f"Scan Thumb ({stem}): {summary}")
+
+        if not thumb_ready:
+            self._checkpoint_item(item, detail="Đang vẽ lại thumbnail bằng ChatGPT…")
+            image_gen.ensure_ready(
+                wait_for_user=True,
+                allow_image_result=True,
+                on_state=lambda _st, msg: self._push_log(f"ChatGPT ({stem}): {msg}"),
+            )
+            raw_generated = image_gen.generate(
+                downloaded_ref,
+                settings["image_prompt"],
+                ref,
+                gen_base,
+                on_progress=lambda msg: self._push_log(f"ChatGPT ({stem}): {msg}"),
+                model=settings["image_model"],
+                cleanup=bool(settings.get("image_cleanup", False)),
+            )
+            norm_jpg = Path(self.normalize_thumb_fn(raw_generated, str(studio_jpg)))
+            png_out = Path(self.jpg_to_png_fn(norm_jpg, muse_png))
+        else:
+            norm_jpg = existing_thumb
+            png_out = existing_img
+
+        self._ensure_generated_seo(item, settings, image_gen, img_dir)
+        self._ensure_singer_cutout(item, settings, image_gen, img_dir, png_out)
+
+        final_summary = item.get("overlay_summary") or summarize_resolved_overlay(resolve_item_overlay_text(item))
         self._checkpoint_item(
             item,
-            reference_image_path=str(downloaded_ref),
+            reference_image_path=str(downloaded_ref or item.get("reference_image_path") or ""),
             studio_thumbnail_path=str(norm_jpg),
             image_path=str(png_out),
+            overlay_summary=final_summary,
             steps={"redraw_thumb": "successful"},
-            detail=f"Đã lưu ảnh mới: {png_out.name}",
+            detail=f"Đã lưu ảnh mới: {png_out.name} · {final_summary}",
         )
 
     def _stage_compose_video(
@@ -855,7 +1215,7 @@ class AllInOnePipelineController:
         *,
         rng: random.Random | None = None,
     ) -> None:
-        signature = _compose_signature(settings)
+        signature = _compose_signature(settings, item)
         existing_vid = Path(item.get("video_path") or "")
         if (
             item["steps"].get("compose_video") == "successful"
@@ -901,29 +1261,37 @@ class AllInOnePipelineController:
             except Exception:
                 dur = 0.0
 
+        resolved = resolve_item_overlay_text(item)
+        summary = summarize_resolved_overlay(resolved)
+        singer_cutout = str(item.get("singer_cutout_path") or "")
+        if not (singer_cutout and Path(singer_cutout).is_file()):
+            singer_cutout = ""
         self._checkpoint_item(
             item,
             status="processing",
+            overlay_summary=summary,
             steps={"compose_video": "processing"},
-            detail=f"Đang ghép video nền {chosen_bg.name} + {len(chosen_effects)} hiệu ứng + chữ…",
+            detail=f"Đang ghép {chosen_bg.name} + {len(chosen_effects)} hiệu ứng · {summary}…",
         )
         vid_dir.mkdir(parents=True, exist_ok=True)
         dest_mp4 = vid_dir / f"{item['stem']}.mp4"
         eff_names = ", ".join(p.name for p in chosen_effects) or "Không"
         self._push_log(
-            f"Compose ({item['stem']}): Video nền={chosen_bg.name} | Hiệu ứng ({len(chosen_effects)})=[{eff_names}]"
+            f"Compose ({item['stem']}): Video nền={chosen_bg.name} | Hiệu ứng ({len(chosen_effects)})=[{eff_names}] | Chữ={summary}"
+            + (f" | Ca sĩ={Path(singer_cutout).name}" if singer_cutout else "")
         )
         render_info = self.compose_video_fn(
             source_video_path=str(chosen_bg),
             output_path=str(dest_mp4),
             effect_paths=[str(p) for p in chosen_effects],
-            text_overlay_enabled=bool(settings.get("text_overlay_enabled", True)),
-            overlay_title=str(settings.get("overlay_title") or ""),
-            overlay_subtitle=str(settings.get("overlay_subtitle") or ""),
-            overlay_song_list=str(settings.get("overlay_song_list") or ""),
-            auto_number_songs=bool(settings.get("auto_number_songs", True)),
-            text_layout_mode=str(settings.get("text_layout_mode") or "random"),
-            text_animation_mode=str(settings.get("text_animation_mode") or "random"),
+            singer_image_path=singer_cutout or None,
+            text_overlay_enabled=True,
+            overlay_title=resolved["title"],
+            overlay_subtitle=resolved["subtitle"],
+            overlay_song_list="\n".join(resolved["songs"]),
+            auto_number_songs=True,
+            text_layout_mode="random",
+            text_animation_mode="random",
             target_duration=float(dur) if dur and float(dur) > 0 else None,
             loop_transition=True,
             rng=chooser,
@@ -945,9 +1313,10 @@ class AllInOnePipelineController:
             selected_effects=[str(p) for p in chosen_effects],
             chosen_layout=layout_used,
             chosen_animation=anim_used,
+            overlay_summary=summary,
             compose_signature=signature,
             steps={"compose_video": "successful", "merge": "pending"},
-            detail=f"Đã ghép xong video nền + {len(chosen_effects)} hiệu ứng: {Path(out_path).name}",
+            detail=f"Đã ghép xong {Path(out_path).name} ({summary})",
         )
 
     def _validate_matched_pair(self, item: dict[str, Any], match_by_name: bool) -> None:
@@ -1116,13 +1485,10 @@ class AllInOnePipelineController:
 
         out_dir.mkdir(parents=True, exist_ok=True)
         overlay_png = getattr(channel, "overlay_png", "") or ""
-        has_custom_visuals = bool(item.get("selected_effects")) or bool(item.get("chosen_layout")) or (
-            bool(settings.get("text_overlay_enabled", True))
-            and bool(
-                str(settings.get("overlay_title") or "").strip()
-                or str(settings.get("overlay_subtitle") or "").strip()
-                or str(settings.get("overlay_song_list") or "").strip()
-            )
+        has_custom_visuals = (
+            bool(item.get("selected_effects"))
+            or bool(item.get("chosen_layout"))
+            or bool(item.get("overlay_summary"))
         )
         channel_name = "" if has_custom_visuals else (getattr(channel, "name", "") or "")
 
@@ -1322,6 +1688,9 @@ class AllInOnePipelineController:
         item: dict[str, Any],
         settings: dict[str, Any],
         thumb_browser: Any,
+        *,
+        image_gen: Any = None,
+        img_dir: Path | None = None,
     ) -> None:
         if settings["flow_mode"] == "delete_back_flow":
             self._checkpoint_item(
@@ -1362,8 +1731,19 @@ class AllInOnePipelineController:
         ref = item.get("reference") or {}
         if not item.get("studio_thumbnail_path") or not thumb_path.is_file():
             raise ValueError("Chưa có ảnh thumbnail đã vẽ trước đó để chạy SEO tự động.")
-        if not ref.get("title"):
-            raise ValueError("Chưa có thông tin SEO tham chiếu để chép metadata.")
+
+        if img_dir is None:
+            _, img_dir, _, _ = _resolve_folder_defaults(settings)
+        self._ensure_generated_seo(item, settings, image_gen, img_dir)
+
+        gen_seo = item.get("generated_seo") if isinstance(item.get("generated_seo"), dict) else {}
+        effective_ref = {**ref}
+        if gen_seo.get("title"):
+            effective_ref["title"] = str(gen_seo["title"])
+            effective_ref["description"] = str(gen_seo.get("description") or "")
+
+        if not effective_ref.get("title"):
+            raise ValueError("Chưa có tiêu đề SEO từ ChatGPT hoặc video tham chiếu.")
 
         channel_id = settings["channel_id"]
         video_id = item["video_id"]
@@ -1374,7 +1754,7 @@ class AllInOnePipelineController:
             item,
             status="processing",
             steps={"auto_seo": "processing"},
-            detail="Đang chạy Auto SEO (dùng lại ảnh thumb đã vẽ, không vẽ lại)…",
+            detail=f"Đang chạy Auto SEO ({'GPT SEO mới' if gen_seo.get('title') else 'SEO tham chiếu'})…",
         )
 
         occupied_stamps = self._collect_occupied_timestamps(channel_id)
@@ -1398,7 +1778,7 @@ class AllInOnePipelineController:
             channel_id,
             video_id,
             str(thumb_path),
-            ref,
+            effective_ref,
             publish_at,
             expected_title=str(item.get("uploaded_title") or _sanitize_title(item["stem"])),
             expected_description="",
@@ -1432,8 +1812,16 @@ class AllInOnePipelineController:
                     not (it["steps"].get("find_seo") == "successful" and (it.get("reference") or {}).get("video_id"))
                     for it in selected
                 )
-                needs_img = action in {"full", "redraw_thumb"}
                 needs_seo = action in {"full", "auto_seo"} and settings["flow_mode"] == "add_audio_flow" and settings.get("auto_seo_enabled", True)
+                needs_seo_gen = needs_seo and any(
+                    not (
+                        isinstance(it.get("generated_seo"), dict)
+                        and it["generated_seo"].get("title")
+                        and it["generated_seo"].get("prompt_signature") == _seo_prompt_signature(settings, it)
+                    )
+                    for it in selected
+                )
+                needs_img = action in {"full", "redraw_thumb"} or needs_seo_gen
 
                 if needs_ref:
                     ref_browser = self.reference_factory()
@@ -1462,7 +1850,7 @@ class AllInOnePipelineController:
                         if action in {"full", "flow_upload"}:
                             self._stage_flow_and_upload(item, settings, out_dir)
                         if action in {"full", "auto_seo"} and action != "flow_upload":
-                            self._stage_auto_seo(item, settings, thumb_browser)
+                            self._stage_auto_seo(item, settings, thumb_browser, image_gen=image_gen, img_dir=img_dir)
                         elif action in {"find_seo", "redraw_thumb", "compose_video", "flow_upload"}:
                             # Mark ready/paused at stage boundary when running single stage
                             if item.get("status") == "processing":
