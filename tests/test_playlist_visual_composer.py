@@ -91,8 +91,8 @@ class PlaylistVisualComposerTests(unittest.TestCase):
                     rng=random.Random(7),
                 )
                 self.assertEqual(plan.layout_mode, layout_mode)
-                self.assertGreaterEqual(plan.title_size, 40)
-                self.assertGreaterEqual(plan.song_size, 18)
+                self.assertGreaterEqual(plan.title_size, 52)
+                self.assertGreaterEqual(plan.song_size, 26)
                 self.assertGreaterEqual(plan.title_y, 70)
                 self.assertLessEqual(plan.title_y, 380)
                 self.assertTrue(plan.song_columns)
@@ -115,7 +115,7 @@ class PlaylistVisualComposerTests(unittest.TestCase):
             "curtain_tb_lr": r"\clip(",
             "flip_3d_lr": r"\fry0",
             "focus_glide": r"\blur14",
-            "neon_sway": r"\frz-2",
+            "neon_sway": r"\frz-6",
         }
         for anim_mode, expected_tag in tag_expectations.items():
             with self.subTest(animation=anim_mode):
@@ -256,8 +256,9 @@ class PlaylistVisualComposerTests(unittest.TestCase):
         def _rects_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
             return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
 
+        frame_area = 1920 * 1080
         songs = [f"{i:02d}. Bài hát rất hay số {i} thử nghiệm độ dài" for i in range(1, 17)]
-        for singer_dims in ((400, 800), (700, 700), (800, 500)):
+        for singer_dims in ((400, 800), (850, 1000), (900, 410)):
             for layout_mode in CONCRETE_SINGER_TEXT_LAYOUTS:
                 with self.subTest(singer_dims=singer_dims, layout=layout_mode):
                     plan = build_text_placement_plan(
@@ -271,13 +272,27 @@ class PlaylistVisualComposerTests(unittest.TestCase):
                         rng=random.Random(5),
                     )
                     self.assertIsNotNone(plan.singer_placement)
+                    sp = plan.singer_placement
+                    area_ratio = (sp.width * sp.height) / float(frame_area)
+                    if singer_dims == (400, 800) and layout_mode in ("singer_left_right_stage", "singer_right_left_stage"):
+                        self.assertGreaterEqual(area_ratio, 0.40)
+                    elif singer_dims == (850, 1000):
+                        self.assertGreaterEqual(area_ratio, 0.40)
+                    elif singer_dims == (900, 410) and layout_mode in ("singer_bottom_left_header_top", "singer_bottom_right_header_top"):
+                        self.assertGreaterEqual(area_ratio, 0.40)
+                    self.assertLessEqual(area_ratio, 0.50)
+
+                    self.assertGreaterEqual(plan.title_size, 70)
+                    self.assertGreaterEqual(plan.song_size, 29)
+
                     boxes = compute_plan_bounding_boxes(plan)
                     self.assertEqual(len(boxes["singer"]), 1)
                     self.assertEqual(len(boxes["subtitle"]), 1)
                     self.assertEqual(len(boxes["title"]), 1)
                     self.assertEqual(len(boxes["song_rows"]), 16)
+                    # Slight overlap over singer cutout is allowed; text elements must NEVER overlap each other.
                     named_rects: list[tuple[str, tuple[float, float, float, float]]] = []
-                    for kind in ("singer", "subtitle", "title", "song_rows"):
+                    for kind in ("subtitle", "title", "song_rows"):
                         for idx, rect in enumerate(boxes[kind]):
                             named_rects.append((f"{kind}[{idx}]", rect))
                     for i in range(len(named_rects)):
@@ -288,6 +303,92 @@ class PlaylistVisualComposerTests(unittest.TestCase):
                                 _rects_overlap(r1, r2),
                                 f"Overlap between {n1}={r1} and {n2}={r2} in {layout_mode}",
                             )
+
+        # Aspect-matched 'random' mode always gives huge hero singer placement + large editorial typography
+        for s_dims in ((400, 800), (900, 410)):
+            plan_rand = build_text_placement_plan(
+                title="MIX POPULAR 2026",
+                subtitle="PLAYLIST",
+                song_lines=songs[:12],
+                layout_mode="random",
+                singer_image_path="singer.png",
+                singer_size=s_dims,
+                rng=random.Random(1),
+            )
+            sp = plan_rand.singer_placement
+            self.assertGreaterEqual((sp.width * sp.height) / float(frame_area), 0.40)
+            self.assertGreaterEqual(plan_rand.title_size, 102)
+            self.assertGreaterEqual(plan_rand.song_size, 31)
+
+    def test_font_variety_and_italic_vs_regular_styles(self):
+        songs_vn = [f"{i:02d}. Bài hát số {i}" for i in range(1, 9)]
+        songs_lat = [f"{i:02d}. Song Name {i}" for i in range(1, 9)]
+        plain_fallbacks = {"Arial", "Tahoma", "Verdana"}
+        for title_sample, song_sample in (("Cứ Đi Rồi Sẽ Đến", songs_vn), ("MIX POPULAR 2026", songs_lat)):
+            title_families: set[str] = set()
+            song_families: set[str] = set()
+            title_italics: set[bool] = set()
+            song_italics: set[bool] = set()
+            for seed in range(30):
+                plan = build_text_placement_plan(
+                    title=title_sample,
+                    subtitle="PLAYLIST",
+                    song_lines=song_sample,
+                    rng=random.Random(seed),
+                )
+                self.assertNotIn(plan.title_font.family_name, plain_fallbacks)
+                self.assertNotIn(plan.song_font.family_name, plain_fallbacks)
+                self.assertNotEqual(plan.title_font.family_name, plan.song_font.family_name)
+                title_families.add(plan.title_font.family_name)
+                song_families.add(plan.song_font.family_name)
+                title_italics.add(plan.title_italic)
+                song_italics.add(plan.song_italic)
+                ass = build_playlist_ass_script(plan, duration_seconds=9.0)
+                expected_t_col = f",-1,{-1 if plan.title_italic else 0},0,0,"
+                self.assertIn(expected_t_col, ass)
+            self.assertGreaterEqual(len(title_families), 5)
+            self.assertGreaterEqual(len(song_families), 4)
+            self.assertEqual(title_italics, {True, False})
+            self.assertEqual(song_italics, {True, False})
+
+    def test_all_10_animations_have_continuous_mid_cycle_motion_in_ffmpeg(self):
+        from src.channel_watermark import ffmpeg_escape_filter_path
+
+        songs = ["01. No Sufriré Por Nadie", "02. El Mejor", "03. Contentoso", "04. Me Voy De Tu Vida"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for anim_mode in CONCRETE_TEXT_ANIMATIONS:
+                with self.subTest(animation=anim_mode):
+                    plan = build_text_placement_plan(
+                        title="MIX POPULAR 2026",
+                        subtitle="PLAYLIST",
+                        song_lines=songs,
+                        layout_mode="split_center_top",
+                        animation_mode=anim_mode,
+                        rng=random.Random(7),
+                    )
+                    ass_path = root / f"{anim_mode}.ass"
+                    ass_path.write_text(build_playlist_ass_script(plan, duration_seconds=9.0), encoding="utf-8-sig")
+                    esc = ffmpeg_escape_filter_path(str(ass_path))
+                    f1 = root / f"{anim_mode}_t1.rgb"
+                    f2 = root / f"{anim_mode}_t2.rgb"
+                    for ts, out_rgb in (("4.40", f1), ("5.05", f2)):
+                        subprocess.run(
+                            [
+                                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                                "-f", "lavfi", "-i", "color=c=0x101828:s=1920x1080:r=30:d=9.0",
+                                "-ss", ts,
+                                "-vf", f"ass='{esc}',scale=480:270",
+                                "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                                str(out_rgb),
+                            ],
+                            check=True,
+                        )
+                    self.assertNotEqual(
+                        f1.read_bytes(),
+                        f2.read_bytes(),
+                        f"Animation '{anim_mode}' rendered static identical frames at t=4.40s vs t=5.05s",
+                    )
 
     def test_prepare_singer_cutout_png_and_real_ffmpeg_composite(self):
         def _write_raw_png(rgba_bytes: bytes, w: int, h: int, dest: Path) -> None:

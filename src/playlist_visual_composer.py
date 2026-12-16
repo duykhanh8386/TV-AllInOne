@@ -123,35 +123,93 @@ _COLOR_PALETTES: tuple[dict[str, str], ...] = (
     },
 )
 
-_TITLE_FONT_CANDIDATES: tuple[str, ...] = (
-    "segoesc.ttf",
-    "BRUSHSCI.TTF",
-    "georgiai.ttf",
-    "georgiab.ttf",
-    "palabi.ttf",
-    "cambriaz.ttf",
-    "BOOKOSBI.TTF",
-    "timesbi.ttf",
-    "Candaraz.ttf",
-    "segoeprb.ttf",
+_TITLE_PRIMARY_FONTS: tuple[str, ...] = (
+    "SCRIPTBL.TTF",       # Script MT Bold (lush calligraphic brush script)
+    "segoescb.ttf",       # Segoe Script Bold
+    "BRUSHSCI.TTF",       # Brush Script MT
+    "HARLOWSI.TTF",       # Harlow Solid Italic
+    "FORTE.TTF",          # Forte
+    "LCALLIG.TTF",        # Lucida Calligraphy
+    "MTCORSVA.TTF",       # Monotype Corsiva
+    "Gabriola.ttf",       # Gabriola
+    "PRISTINA.TTF",       # Pristina
+    "COOPBL.TTF",         # Cooper Black
+    "BOOKOSBI.TTF",       # Bookman Old Style Bold Italic
+    "SCHLBKBI.TTF",       # Century Schoolbook Bold Italic
+    "GARABD.TTF",         # Garamond Bold
+    "georgiaz.ttf",       # Georgia Bold Italic
+    "ELEPHNTI.TTF",       # Elephant Italic
+    "ROCKBI.TTF",         # Rockwell Bold Italic
+    "GOTHICBI.TTF",       # Century Gothic Bold Italic
+    "GILBI___.TTF",       # Gill Sans MT Bold Italic
+    "palabi.ttf",         # Palatino Linotype Bold Italic (supports full Vietnamese)
+    "cambriaz.ttf",       # Cambria Bold Italic (supports full Vietnamese)
+    "constanz.ttf",       # Constantia Bold Italic (supports full Vietnamese)
+    "SitkaVF-Italic.ttf", # Sitka Italic (supports full Vietnamese)
+    "Candaraz.ttf",       # Candara Bold Italic (supports full Vietnamese)
+    "corbelz.ttf",        # Corbel Bold Italic (supports full Vietnamese)
+    "timesbi.ttf",        # Times New Roman Bold Italic (supports full Vietnamese)
+)
+_TITLE_FALLBACK_FONTS: tuple[str, ...] = (
+    "bahnschrift.ttf",
+    "seguibli.ttf",
+    "segoeuib.ttf",
+    "LeelaUIb.ttf",
     "LeelawUI.ttf",
     "LEELAWAD.TTF",
     "tahomabd.ttf",
-    "segoeuib.ttf",
     "arialbd.ttf",
+)
+_TITLE_FONT_CANDIDATES: tuple[str, ...] = _TITLE_PRIMARY_FONTS + _TITLE_FALLBACK_FONTS
+
+_SCRIPT_TITLE_FAMILIES: frozenset[str] = frozenset({
+    "script mt bold",
+    "segoe script",
+    "brush script mt",
+    "harlow solid italic",
+    "forte",
+    "lucida calligraphy",
+    "monotype corsiva",
+    "gabriola",
+    "pristina",
+})
+
+_SONG_PRIMARY_FONTS: tuple[str, ...] = (
+    "Candarab.ttf",
+    "corbelb.ttf",
+    "GOTHICB.TTF",
+    "GILB____.TTF",
+    "seguisbi.ttf",
+    "calibrib.ttf",
+    "bahnschrift.ttf",
+    "palab.ttf",
+    "constanb.ttf",
+    "cambriab.ttf",
+    "BOOKOSB.TTF",
+    "georgiab.ttf",
+    "SitkaVF.ttf",
+    "trebucbd.ttf",
+)
+_SONG_FALLBACK_FONTS: tuple[str, ...] = (
+    "segoeuib.ttf",
+    "LeelaUIb.ttf",
+    "LeelawUI.ttf",
+    "LEELAWAD.TTF",
+    "tahomabd.ttf",
+    "arialbd.ttf",
+)
+_SONG_FONT_CANDIDATES: tuple[str, ...] = _SONG_PRIMARY_FONTS + _SONG_FALLBACK_FONTS
+
+_TYPOGRAPHY_PRESETS: tuple[dict[str, bool], ...] = (
+    {"title_italic": True, "subtitle_italic": False, "song_italic": False, "song_bold": True},
+    {"title_italic": False, "subtitle_italic": True, "song_italic": True, "song_bold": True},
+    {"title_italic": True, "subtitle_italic": True, "song_italic": True, "song_bold": False},
+    {"title_italic": False, "subtitle_italic": False, "song_italic": False, "song_bold": True},
+    {"title_italic": True, "subtitle_italic": False, "song_italic": True, "song_bold": True},
+    {"title_italic": False, "subtitle_italic": False, "song_italic": False, "song_bold": False},
 )
 
-_SONG_FONT_CANDIDATES: tuple[str, ...] = (
-    "segoeuib.ttf",
-    "segoeui.ttf",
-    "bahnschrift.ttf",
-    "calibrib.ttf",
-    "Candarab.ttf",
-    "LeelawUI.ttf",
-    "LEELAWAD.TTF",
-    "tahomabd.ttf",
-    "arialbd.ttf",
-)
+_FONT_METRICS_CACHE: dict[str, FontMetrics] = {}
 
 _NUMBER_PREFIX_RE = re.compile(r"^\s*(?:[•\-\*]\s*)?\d{1,3}\s*[\.\)\-:]\s*")
 _COPY_INDEX_SUFFIX_RE = re.compile(r"\s*\(\d{1,2}\)\s*$")
@@ -186,6 +244,10 @@ class SingerPlacement:
     box_y: int
     box_width: int
     box_height: int
+    scaled_width: int = 0
+    scaled_height: int = 0
+    crop_x: int = 0
+    crop_y: int = 0
 
 
 @dataclass(frozen=True)
@@ -209,6 +271,10 @@ class TextPlacementPlan:
     song_columns: tuple[tuple[int, int, int, int, int, int, tuple[str, ...]], ...]
     title_lines: tuple[str, ...] = ()
     singer_placement: SingerPlacement | None = None
+    title_italic: bool = False
+    subtitle_italic: bool = False
+    song_italic: bool = False
+    song_bold: bool = True
 
 
 def _path_key(value: str | os.PathLike[str]) -> str:
@@ -572,6 +638,10 @@ def load_font_metrics(font_path: Path | None) -> FontMetrics:
     """Parse TrueType font family name and horizontal advance widths via stdlib struct."""
     if font_path is None or not font_path.is_file():
         return FontMetrics(path="", family_name="Segoe UI", units_per_em=2048, advance_by_glyph=(), cmap={})
+    cache_key = str(font_path).casefold()
+    cached = _FONT_METRICS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     try:
         blob = font_path.read_bytes()
     except OSError:
@@ -596,13 +666,15 @@ def load_font_metrics(font_path: Path | None) -> FontMetrics:
             adv = struct.unpack_from(">H", blob, hm_off + idx * 4)[0]
             advances.append(adv)
     cmap = _extract_ttf_cmap(blob, tables)
-    return FontMetrics(
+    metrics = FontMetrics(
         path=str(font_path),
         family_name=family,
         units_per_em=units_per_em,
         advance_by_glyph=tuple(advances),
         cmap=cmap,
     )
+    _FONT_METRICS_CACHE[cache_key] = metrics
+    return metrics
 
 
 def _fallback_grapheme_advance(glyph: str, font_size: float) -> float:
@@ -648,14 +720,21 @@ def measure_text_width(font: FontMetrics, text: str, font_size: float, *, spacin
     return sum(measure_grapheme_advance(font, g, font_size) for g in clusters) + max(0, len(clusters) - 1) * spacing
 
 
-def _fit_text_ellipsis(font: FontMetrics, text: str, font_size: float, max_width: float) -> str:
-    if measure_text_width(font, text, font_size) <= max_width:
+def _fit_text_ellipsis(
+    font: FontMetrics,
+    text: str,
+    font_size: float,
+    max_width: float,
+    *,
+    spacing: float = 0.0,
+) -> str:
+    if measure_text_width(font, text, font_size, spacing=spacing) <= max_width:
         return text
     clusters = split_graphemes(text)
     while len(clusters) > 3:
         clusters.pop()
         candidate = "".join(clusters).rstrip() + "…"
-        if measure_text_width(font, candidate, font_size) <= max_width:
+        if measure_text_width(font, candidate, font_size, spacing=spacing) <= max_width:
             return candidate
     return text
 
@@ -665,30 +744,58 @@ def _pick_compatible_font(
     sample_text: str,
     rng: random.Random,
     *,
-    top_pool: int = 5,
+    fallback_candidates: tuple[str, ...] = (),
+    exclude_family: str = "",
+    top_pool: int | None = None,
 ) -> FontMetrics:
     dirs = _font_search_dirs()
-    available: list[Path] = []
-    seen: set[str] = set()
-    for name in candidates:
-        for base in dirs:
-            p = base / name
-            if p.is_file():
-                key = str(p).casefold()
-                if key not in seen:
-                    seen.add(key)
-                    available.append(p)
-                break
     clean_sample = " ".join(str(sample_text or "").split())
-    compatible = (
-        [p for p in available if font_supports_text(p, clean_sample)]
-        if clean_sample
-        else list(available)
-    )
-    pool = compatible[:top_pool] if compatible else available[:top_pool]
+
+    def _resolve_compatible(names: tuple[str, ...]) -> tuple[list[Path], list[Path]]:
+        installed: list[Path] = []
+        seen: set[str] = set()
+        for name in names:
+            for base in dirs:
+                p = base / name
+                if p.is_file():
+                    key = str(p).casefold()
+                    if key not in seen:
+                        seen.add(key)
+                        installed.append(p)
+                    break
+        compatible = (
+            [p for p in installed if font_supports_text(p, clean_sample)]
+            if clean_sample
+            else list(installed)
+        )
+        return installed, compatible
+
+    installed_primary, compatible_primary = _resolve_compatible(candidates)
+    chosen_paths = compatible_primary
+    if not chosen_paths and fallback_candidates:
+        installed_fallback, compatible_fallback = _resolve_compatible(fallback_candidates)
+        chosen_paths = compatible_fallback or installed_primary or installed_fallback
+    elif not chosen_paths:
+        chosen_paths = installed_primary
+
+    pool = chosen_paths if top_pool is None else chosen_paths[:top_pool]
     if not pool:
         return FontMetrics(path="", family_name="Segoe UI", units_per_em=2048, advance_by_glyph=(), cmap={})
-    return load_font_metrics(rng.choice(pool))
+
+    loaded_pool: list[FontMetrics] = []
+    seen_families: set[str] = set()
+    for p in pool:
+        fm = load_font_metrics(p)
+        fam_key = fm.family_name.casefold()
+        if fam_key not in seen_families:
+            seen_families.add(fam_key)
+            loaded_pool.append(fm)
+
+    if exclude_family:
+        contrasting = [fm for fm in loaded_pool if fm.family_name.casefold() != exclude_family.casefold()]
+        if contrasting:
+            loaded_pool = contrasting
+    return rng.choice(loaded_pool)
 
 
 def _split_songs_into_two(songs: list[str]) -> tuple[list[str], list[str]]:
@@ -696,6 +803,54 @@ def _split_songs_into_two(songs: list[str]) -> tuple[list[str], list[str]]:
         return list(songs), []
     mid = (len(songs) + 1) // 2
     return songs[:mid], songs[mid:]
+
+
+def _fit_singer_hero_placement(
+    image_path: str,
+    singer_size: tuple[int, int],
+    singer_box: tuple[int, int, int, int],
+) -> SingerPlacement:
+    """Scale singer uniformly up toward 40-50% of frame area inside `singer_box` without touching text."""
+    bx, by, bw, bh = singer_box
+    sw, sh = float(singer_size[0]), float(singer_size[1])
+    s_fit = min(bw / sw, bh / sh)
+    # Target ~43% of 1920x1080; allow gentle bottom leg trim and max 15% total horizontal trim on wide bands.
+    target_area = 0.435 * CANVAS_WIDTH * CANVAS_HEIGHT
+    max_scale = min((bw * 1.15) / sw, (bh * 1.55) / sh)
+    chosen_s = s_fit
+    if max_scale > s_fit:
+        steps = 40
+        for step in range(steps + 1):
+            cand_s = s_fit + (max_scale - s_fit) * (step / float(steps))
+            vis_w_f = min(float(bw), sw * cand_s)
+            vis_h_f = min(float(bh), sh * cand_s)
+            chosen_s = cand_s
+            if vis_w_f * vis_h_f >= target_area:
+                break
+
+    scaled_w = max(2, (int(round(sw * chosen_s)) // 2) * 2)
+    scaled_h = max(2, (int(round(sh * chosen_s)) // 2) * 2)
+    vis_w = max(2, min(bw, scaled_w) // 2 * 2)
+    vis_h = max(2, min(bh, scaled_h) // 2 * 2)
+    crop_x = max(0, ((scaled_w - vis_w) // 2 // 2) * 2)
+    crop_y = 0
+    draw_x = bx + (bw - vis_w) // 2
+    draw_y = by + bh - vis_h
+    return SingerPlacement(
+        image_path=str(image_path or ""),
+        x=draw_x,
+        y=draw_y,
+        width=vis_w,
+        height=vis_h,
+        box_x=bx,
+        box_y=by,
+        box_width=bw,
+        box_height=bh,
+        scaled_width=scaled_w,
+        scaled_height=scaled_h,
+        crop_x=crop_x,
+        crop_y=crop_y,
+    )
 
 
 def build_text_placement_plan(
@@ -715,111 +870,129 @@ def build_text_placement_plan(
     clean_sub = " ".join(str(subtitle or "").split())
     has_singer = bool(singer_size and singer_size[0] > 0 and singer_size[1] > 0)
     if has_singer:
-        chosen_layout = (
-            layout_mode
-            if layout_mode in CONCRETE_SINGER_TEXT_LAYOUTS
-            else chooser.choice(CONCRETE_SINGER_TEXT_LAYOUTS)
-        )
+        if layout_mode in CONCRETE_SINGER_TEXT_LAYOUTS:
+            chosen_layout = layout_mode
+        else:
+            singer_aspect = singer_size[0] / float(singer_size[1])
+            if singer_aspect >= 1.32:
+                chosen_pool = ("singer_bottom_left_header_top", "singer_bottom_right_header_top")
+            elif singer_aspect <= 0.78:
+                chosen_pool = ("singer_left_right_stage", "singer_right_left_stage")
+            else:
+                chosen_pool = ("singer_left_right_stage", "singer_right_left_stage", "singer_bottom_left_header_top", "singer_bottom_right_header_top", "singer_center_split_stage")
+            chosen_layout = chooser.choice(chosen_pool)
     else:
         chosen_layout = layout_mode if layout_mode in CONCRETE_TEXT_LAYOUTS else chooser.choice(CONCRETE_TEXT_LAYOUTS)
     chosen_anim = animation_mode if animation_mode in CONCRETE_TEXT_ANIMATIONS else chooser.choice(CONCRETE_TEXT_ANIMATIONS)
     palette = chooser.choice(_COLOR_PALETTES)
+    typo = chooser.choice(_TYPOGRAPHY_PRESETS)
 
     combined_title_sample = f"{clean_title} {clean_sub}".strip()
     song_sample = " ".join(song_lines[:10])
-    title_font = _pick_compatible_font(_TITLE_FONT_CANDIDATES, combined_title_sample or song_sample, chooser)
-    song_font = _pick_compatible_font(_SONG_FONT_CANDIDATES, song_sample or combined_title_sample, chooser, top_pool=4)
+    title_font = _pick_compatible_font(
+        _TITLE_PRIMARY_FONTS,
+        combined_title_sample or song_sample,
+        chooser,
+        fallback_candidates=_TITLE_FALLBACK_FONTS,
+    )
+    song_font = _pick_compatible_font(
+        _SONG_PRIMARY_FONTS,
+        song_sample or combined_title_sample,
+        chooser,
+        fallback_candidates=_SONG_FALLBACK_FONTS,
+        exclude_family=title_font.family_name,
+    )
 
     # Geometry per layout preset on 1920x1080 avoiding top-left/top-right HUD & bottom timecode bar.
     title_lines = wrap_balanced_title_lines(
         clean_title,
-        max_line_chars=26 if chosen_layout in ("left_showcase", "right_showcase") else 30,
+        max_line_chars=22 if chosen_layout in ("left_showcase", "right_showcase", "singer_left_right_stage", "singer_right_left_stage") else 26,
     )
     two_line_title = len(title_lines) > 1
     singer_box: tuple[int, int, int, int] | None = None
 
     if has_singer:
-        sub_y = 82
-        title_y = 198 if two_line_title else (178 if clean_sub else 155)
-        y_col_min = 325
+        sub_y = 66
+        title_y = 202 if two_line_title else (178 if clean_sub else 156)
+        y_col_min = 340
         if chosen_layout == "singer_left_right_stage":
-            singer_box = (90, 140, 630, 940)
-            title_x, title_max_w, sub_x = 1295, 960, 1295
+            singer_box = (0, 36, 930, 1044)
+            title_x, title_max_w, sub_x = 1220, 1220, 1220
             if len(song_lines) > 8:
                 left_rows, right_rows = _split_songs_into_two(song_lines)
                 raw_columns = [
-                    (0, 4, 800, 470, y_col_min, 885, left_rows),
-                    (1, 4, 1315, 470, y_col_min, 885, right_rows),
+                    (0, 4, 800, 505, y_col_min, 885, left_rows),
+                    (1, 4, 1335, 505, y_col_min, 885, right_rows),
                 ]
             else:
-                raw_columns = [(0, 4, 810, 940, y_col_min, 885, list(song_lines))] if song_lines else []
+                raw_columns = [(0, 4, 880, 940, y_col_min, 885, list(song_lines))] if song_lines else []
         elif chosen_layout == "singer_right_left_stage":
-            singer_box = (1200, 140, 630, 940)
-            title_x, title_max_w, sub_x = 625, 960, 625
+            singer_box = (990, 36, 930, 1044)
+            title_x, title_max_w, sub_x = 700, 1220, 700
             if len(song_lines) > 8:
                 left_rows, right_rows = _split_songs_into_two(song_lines)
                 raw_columns = [
-                    (0, 4, 125, 470, y_col_min, 885, left_rows),
-                    (1, 4, 640, 470, y_col_min, 885, right_rows),
+                    (0, 4, 80, 505, y_col_min, 885, left_rows),
+                    (1, 4, 615, 505, y_col_min, 885, right_rows),
                 ]
             else:
-                raw_columns = [(0, 4, 135, 940, y_col_min, 885, list(song_lines))] if song_lines else []
+                raw_columns = [(0, 4, 100, 940, y_col_min, 885, list(song_lines))] if song_lines else []
         elif chosen_layout == "singer_center_split_stage":
-            singer_box = (690, 310, 540, 770)
-            title_x, title_max_w, sub_x = 960, 1340, 960
+            singer_box = (450, 180, 1020, 900)
+            title_x, title_max_w, sub_x = 960, 1440, 960
             split_cols = _split_songs_into_two(song_lines)
-            col_specs = ((0, 4, 115, 520), (1, 6, 1805, 520))
+            col_specs = ((0, 4, 80, 560), (1, 6, 1840, 560))
             raw_columns = [
                 (spec[0], spec[1], spec[2], spec[3], y_col_min, 885, rows)
                 for spec, rows in zip(col_specs, split_cols)
                 if rows
             ]
         elif chosen_layout == "singer_bottom_left_header_top":
-            singer_box = (105, 310, 580, 770)
-            title_x, title_max_w, sub_x = 960, 1360, 960
+            singer_box = (0, 276, 1260, 804)
+            title_x, title_max_w, sub_x = 960, 1440, 960
             if len(song_lines) > 8:
                 left_rows, right_rows = _split_songs_into_two(song_lines)
                 raw_columns = [
-                    (0, 4, 745, 490, y_col_min, 885, left_rows),
-                    (1, 4, 1285, 490, y_col_min, 885, right_rows),
+                    (0, 4, 830, 490, y_col_min, 885, left_rows),
+                    (1, 4, 1350, 490, y_col_min, 885, right_rows),
                 ]
             else:
-                raw_columns = [(0, 4, 765, 980, y_col_min, 885, list(song_lines))] if song_lines else []
+                raw_columns = [(0, 4, 1120, 720, y_col_min, 885, list(song_lines))] if song_lines else []
         else:  # singer_bottom_right_header_top
-            singer_box = (1235, 310, 580, 770)
-            title_x, title_max_w, sub_x = 960, 1360, 960
+            singer_box = (660, 276, 1260, 804)
+            title_x, title_max_w, sub_x = 960, 1440, 960
             if len(song_lines) > 8:
                 left_rows, right_rows = _split_songs_into_two(song_lines)
                 raw_columns = [
-                    (0, 4, 125, 490, y_col_min, 885, left_rows),
-                    (1, 4, 665, 490, y_col_min, 885, right_rows),
+                    (0, 4, 80, 490, y_col_min, 885, left_rows),
+                    (1, 4, 600, 490, y_col_min, 885, right_rows),
                 ]
             else:
-                raw_columns = [(0, 4, 145, 980, y_col_min, 885, list(song_lines))] if song_lines else []
+                raw_columns = [(0, 4, 80, 720, y_col_min, 885, list(song_lines))] if song_lines else []
     elif not song_lines:
         if chosen_layout == "split_center_top":
-            title_x, title_y, title_max_w = 960, (205 if clean_sub else 185), 1120
-            sub_x, sub_y = 960, 105
+            title_x, title_y, title_max_w = 960, (205 if clean_sub else 185), 1440
+            sub_x, sub_y = 960, 96
         elif chosen_layout == "left_showcase":
-            title_x, title_y, title_max_w = 560, (745 if two_line_title else 765), 860
-            sub_x, sub_y = 560, 665
+            title_x, title_y, title_max_w = 600, (745 if two_line_title else 765), 1040
+            sub_x, sub_y = 600, 645
         elif chosen_layout == "right_showcase":
-            title_x, title_y, title_max_w = 1360, (745 if two_line_title else 765), 860
-            sub_x, sub_y = 1360, 665
+            title_x, title_y, title_max_w = 1320, (745 if two_line_title else 765), 1040
+            sub_x, sub_y = 1320, 645
         elif chosen_layout == "center_top_left_list":
-            title_x, title_y, title_max_w = 560, (235 if clean_sub else 210), 860
-            sub_x, sub_y = 560, 135
+            title_x, title_y, title_max_w = 600, (235 if clean_sub else 210), 1040
+            sub_x, sub_y = 600, 125
         else:  # center_top_right_list
-            title_x, title_y, title_max_w = 960, (755 if two_line_title else 780), 1120
-            sub_x, sub_y = 960, 675
+            title_x, title_y, title_max_w = 960, (755 if two_line_title else 780), 1440
+            sub_x, sub_y = 960, 665
         raw_columns = []
     elif chosen_layout == "split_center_top":
-        title_x, title_y, title_max_w = 960, (190 if (clean_sub and two_line_title) else (175 if clean_sub else (170 if two_line_title else 155))), 1020
-        sub_x, sub_y = 960, 96
-        y_col_min = 355 if two_line_title else 320
+        title_x, title_y, title_max_w = 960, (202 if two_line_title else (178 if clean_sub else 156)), 1440
+        sub_x, sub_y = 960, 68
+        y_col_min = 345
         col_specs = (
-            ("left", 4, 125, 670, y_col_min, 860),
-            ("right", 6, 1795, 670, y_col_min, 860),
+            ("left", 4, 115, 720, y_col_min, 885),
+            ("right", 6, 1805, 720, y_col_min, 885),
         )
         split_cols = _split_songs_into_two(song_lines)
         raw_columns = [
@@ -828,73 +1001,87 @@ def build_text_placement_plan(
             if rows
         ]
     elif chosen_layout == "left_showcase":
-        title_x, title_y, title_max_w = 530, (295 if clean_sub else 285), 780
-        sub_x, sub_y = 530, (205 if two_line_title else 230)
-        y_col_min = 420 if two_line_title else 385
-        if len(song_lines) > 7:
+        title_x, title_y, title_max_w = 595, (238 if two_line_title else 216), 960
+        sub_x, sub_y = 595, 108
+        y_col_min = 375
+        if len(song_lines) > 8:
             left_rows, right_rows = _split_songs_into_two(song_lines)
             raw_columns = [
-                (0, 4, 125, 385, y_col_min, 860, left_rows),
-                (1, 4, 535, 385, y_col_min, 860, right_rows),
+                (0, 4, 115, 465, y_col_min, 885, left_rows),
+                (1, 4, 605, 465, y_col_min, 885, right_rows),
             ]
         else:
-            raw_columns = [(0, 4, 125, 760, y_col_min, 860, list(song_lines))] if song_lines else []
+            raw_columns = [(0, 4, 115, 860, y_col_min, 885, list(song_lines))] if song_lines else []
     elif chosen_layout == "right_showcase":
-        title_x, title_y, title_max_w = 1380, (230 if (clean_sub and two_line_title) else (220 if clean_sub else 205)), 780
-        sub_x, sub_y = 1380, (140 if two_line_title else 155)
-        y_col_min = 365 if two_line_title else 320
+        title_x, title_y, title_max_w = 1325, (238 if two_line_title else 216), 960
+        sub_x, sub_y = 1325, 108
+        y_col_min = 375
         if len(song_lines) > 8:
             left_rows, right_rows = _split_songs_into_two(song_lines)
             raw_columns = [
-                (0, 4, 975, 390, y_col_min, 860, left_rows),
-                (1, 4, 1390, 390, y_col_min, 860, right_rows),
+                (0, 4, 850, 465, y_col_min, 885, left_rows),
+                (1, 4, 1340, 465, y_col_min, 885, right_rows),
             ]
         else:
-            raw_columns = [(0, 4, 1020, 750, y_col_min, 860, list(song_lines))] if song_lines else []
+            raw_columns = [(0, 4, 945, 860, y_col_min, 885, list(song_lines))] if song_lines else []
     elif chosen_layout == "center_top_left_list":
-        title_x, title_y, title_max_w = 960, (190 if (clean_sub and two_line_title) else (175 if clean_sub else (170 if two_line_title else 155))), 1020
-        sub_x, sub_y = 960, 96
-        y_col_min = 365 if two_line_title else 330
+        title_x, title_y, title_max_w = 960, (202 if two_line_title else (178 if clean_sub else 156)), 1440
+        sub_x, sub_y = 960, 68
+        y_col_min = 345
         if len(song_lines) > 8:
             left_rows, right_rows = _split_songs_into_two(song_lines)
             raw_columns = [
-                (0, 4, 125, 390, y_col_min, 860, left_rows),
-                (1, 4, 540, 390, y_col_min, 860, right_rows),
+                (0, 4, 115, 465, y_col_min, 885, left_rows),
+                (1, 4, 605, 465, y_col_min, 885, right_rows),
             ]
         else:
-            raw_columns = [(0, 4, 125, 760, y_col_min, 860, list(song_lines))] if song_lines else []
+            raw_columns = [(0, 4, 115, 860, y_col_min, 885, list(song_lines))] if song_lines else []
     else:  # center_top_right_list
-        title_x, title_y, title_max_w = 960, (190 if (clean_sub and two_line_title) else (175 if clean_sub else (170 if two_line_title else 155))), 1020
-        sub_x, sub_y = 960, 96
-        y_col_min = 365 if two_line_title else 330
+        title_x, title_y, title_max_w = 960, (202 if two_line_title else (178 if clean_sub else 156)), 1440
+        sub_x, sub_y = 960, 68
+        y_col_min = 345
         if len(song_lines) > 8:
             left_rows, right_rows = _split_songs_into_two(song_lines)
             raw_columns = [
-                (0, 4, 975, 390, y_col_min, 860, left_rows),
-                (1, 4, 1390, 390, y_col_min, 860, right_rows),
+                (0, 4, 850, 465, y_col_min, 885, left_rows),
+                (1, 4, 1340, 465, y_col_min, 885, right_rows),
             ]
         else:
-            raw_columns = [(0, 4, 1020, 760, y_col_min, 860, list(song_lines))] if song_lines else []
+            raw_columns = [(0, 4, 945, 860, y_col_min, 885, list(song_lines))] if song_lines else []
 
-    # Title auto-fit size (randomized around balanced editorial scale, shrunk cleanly to fit box)
-    if has_singer:
-        target_title = chooser.randint(56, 64) if two_line_title else chooser.randint(76, 90)
-    else:
-        target_title = chooser.randint(64, 78) if two_line_title else chooser.randint(84, 102)
+    # Title auto-fit size (large lush editorial scale, script boost, strict vertical non-overlap clamp)
+    target_title = chooser.randint(80, 96) if two_line_title else chooser.randint(114, 138)
+    if title_font.family_name.casefold() in _SCRIPT_TITLE_FAMILIES:
+        target_title = round(target_title * (1.10 if two_line_title else 1.12))
     if title_lines:
-        ref_w = max(1.0, max(measure_text_width(title_font, line, 100.0) for line in title_lines))
-        max_fit_title = int(math.floor((title_max_w * 0.94) / ref_w * 100.0))
-        title_size = max(40, min(target_title, max_fit_title))
+        ref_w = max(1.0, max(measure_text_width(title_font, line, 100.0, spacing=2.0) for line in title_lines))
+        max_fit_title = int(math.floor((title_max_w * 0.95) / ref_w * 100.0))
+        title_size = max(52, min(target_title, max_fit_title))
     else:
         title_size = target_title
 
-    sub_size = max(24, min(32 if has_singer else 36, round(title_size * 0.36)))
+    sub_size = max(26, min(38, round(title_size * 0.30)))
     if clean_sub:
-        ref_sub_w = max(1.0, measure_text_width(song_font, clean_sub, 100.0))
-        sub_size = max(22, min(sub_size, int(math.floor((title_max_w * 0.72) / ref_sub_w * 100.0))))
+        ref_sub_w = max(1.0, measure_text_width(song_font, clean_sub, 100.0, spacing=3.0))
+        sub_size = max(24, min(sub_size, int(math.floor((title_max_w * 0.72) / ref_sub_w * 100.0))))
+
+    if title_lines and raw_columns:
+        first_col_y_min = min(col[4] for col in raw_columns)
+        min_title_top = (sub_y + sub_size * 0.55 + 10.0) if clean_sub else 34.0
+        max_title_bottom = float(first_col_y_min) - 12.0
+        line_factor = 0.56 + 0.56 * (len(title_lines) - 1)
+        v_max_title = max(48, int(math.floor((max_title_bottom - min_title_top) / (2.0 * line_factor))))
+        title_size = min(title_size, v_max_title)
+        half_title_box = title_size * line_factor
+        y_lo = int(math.ceil(min_title_top + half_title_box))
+        y_hi = int(math.floor(max_title_bottom - half_title_box))
+        if y_lo <= y_hi:
+            title_y = max(y_lo, min(title_y, y_hi))
+        else:
+            title_y = int(round((min_title_top + max_title_bottom) / 2.0))
 
     # Song list auto-fit size across all columns
-    target_song = chooser.randint(27, 33)
+    target_song = chooser.randint(33, 39)
     song_size = target_song
     if raw_columns:
         max_fit_candidates = [target_song]
@@ -902,42 +1089,33 @@ def build_text_placement_plan(
             if not rows:
                 continue
             avail_h = max(80, y_max - y_min)
-            h_fit = int(math.floor(avail_h / (len(rows) * 1.42)))
+            h_fit = int(math.floor(avail_h / (len(rows) * 1.28)))
             max_fit_candidates.append(h_fit)
-            widest_100 = max(measure_text_width(song_font, row, 100.0) for row in rows)
-            if widest_100 > 0:
-                w_fit = int(math.floor((max_w * 0.96) / widest_100 * 100.0))
+            widths_100 = sorted(measure_text_width(song_font, row, 100.0, spacing=0.7) for row in rows)
+            p75_w = widths_100[min(len(widths_100) - 1, int(len(widths_100) * 0.75))]
+            eff_w_100 = min(p75_w, 1480.0)
+            if eff_w_100 > 0:
+                w_fit = int(math.floor((max_w * 0.96) / eff_w_100 * 100.0))
                 max_fit_candidates.append(w_fit)
-        song_size = max(18, min(34, min(max_fit_candidates)))
+        song_size = max(25, min(40, min(max_fit_candidates)))
 
     fitted_columns: list[tuple[int, int, int, int, int, int, tuple[str, ...]]] = []
     for col_idx, align_an, anchor_x, max_w, y_min, y_max, rows in raw_columns:
-        clipped_rows = tuple(_fit_text_ellipsis(song_font, row, song_size, max_w * 0.97) for row in rows)
-        row_step = max(song_size + 10, min(round(song_size * 1.48), (y_max - y_min) // max(1, len(clipped_rows))))
+        clipped_rows = tuple(
+            _fit_text_ellipsis(song_font, row, song_size, max_w * 0.96, spacing=0.7)
+            for row in rows
+        )
+        row_step = max(
+            round(song_size * 1.20),
+            min(round(song_size * 1.44), (y_max - y_min) // max(1, len(clipped_rows))),
+        )
         total_h = row_step * len(clipped_rows)
-        y_top = max(y_min + round(song_size * 0.60), y_max - total_h + row_step // 2)
+        y_top = max(y_min + round(song_size * 0.58), y_max - total_h + row_step // 2)
         fitted_columns.append((col_idx, align_an, anchor_x, y_top, row_step, max_w, clipped_rows))
 
     singer_placement: SingerPlacement | None = None
     if singer_box is not None and singer_size is not None:
-        bx, by, bw, bh = singer_box
-        sw, sh = singer_size
-        scale = min(bw / float(sw), bh / float(sh))
-        draw_w = max(2, (int(round(sw * scale)) // 2) * 2)
-        draw_h = max(2, (int(round(sh * scale)) // 2) * 2)
-        draw_x = bx + (bw - draw_w) // 2
-        draw_y = by + bh - draw_h
-        singer_placement = SingerPlacement(
-            image_path=str(singer_image_path or ""),
-            x=draw_x,
-            y=draw_y,
-            width=draw_w,
-            height=draw_h,
-            box_x=bx,
-            box_y=by,
-            box_width=bw,
-            box_height=bh,
-        )
+        singer_placement = _fit_singer_hero_placement(singer_image_path, singer_size, singer_box)
 
     return TextPlacementPlan(
         layout_mode=chosen_layout,
@@ -958,6 +1136,10 @@ def build_text_placement_plan(
         song_columns=tuple(fitted_columns),
         title_lines=title_lines,
         singer_placement=singer_placement,
+        title_italic=typo["title_italic"],
+        subtitle_italic=typo["subtitle_italic"],
+        song_italic=typo["song_italic"],
+        song_bold=typo["song_bold"],
     )
 
 
@@ -993,7 +1175,7 @@ def compute_plan_bounding_boxes(
     for _col_idx, align_an, anchor_x, y_top, row_step, max_col_w, rows in plan.song_columns:
         for r_idx, row_text in enumerate(rows):
             ry = y_top + r_idx * row_step
-            rw = min(float(max_col_w), measure_text_width(plan.song_font, row_text, plan.song_size, spacing=0.4))
+            rw = min(float(max_col_w), measure_text_width(plan.song_font, row_text, plan.song_size, spacing=0.7))
             rh_half = plan.song_size * 0.54
             if align_an == 6:
                 rx1, rx2 = anchor_x - rw, float(anchor_x)
@@ -1065,6 +1247,7 @@ def _append_segmented_motion_glyph(
     pos_fn,
     style: str = "TitleMain",
     layer: int = 1,
+    align_an: int = 5,
     extra_tags: str = "",
 ) -> None:
     """Emit contiguous piecewise linear \\move segments simulating smooth wave/bounce."""
@@ -1080,9 +1263,9 @@ def _append_segmented_motion_glyph(
         seg_ms = max(40, int(round((sb - sa) * 1000)))
         fade_parts = []
         if s == 0:
-            fade_parts.append(f"\\fad({min(450, seg_ms)},0)")
+            fade_parts.append(f"\\fad({min(380, seg_ms)},0)")
         elif s == steps - 1:
-            fade_parts.append(f"\\fad(0,{min(450, seg_ms)})")
+            fade_parts.append(f"\\fad(0,{min(380, seg_ms)})")
         tags = "".join(fade_parts)
         events.append(
             _dialogue_line(
@@ -1090,9 +1273,31 @@ def _append_segmented_motion_glyph(
                 sa,
                 sb,
                 style,
-                f"{{\\an5\\move({xa:.1f},{ya:.1f},{xb:.1f},{yb:.1f},0,{seg_ms}){tags}{extra_tags}}}{escaped}",
+                f"{{\\an{align_an}\\move({xa:.1f},{ya:.1f},{xb:.1f},{yb:.1f},0,{seg_ms}){tags}{extra_tags}}}{escaped}",
             )
         )
+
+
+def _build_periodic_transforms(
+    start_ms: int,
+    end_ms: int,
+    half_period_ms: int,
+    odd_tag: str,
+    even_tag: str,
+) -> str:
+    """Build continuous alternating ASS \\t(a,b,...) animation transforms over [start_ms, end_ms]."""
+    if end_ms <= start_ms + 120:
+        return ""
+    step = max(220, int(half_period_ms))
+    parts: list[str] = []
+    cur = int(start_ms)
+    flip = True
+    while cur < end_ms:
+        nxt = min(end_ms, cur + step)
+        parts.append(f"\\t({cur},{nxt},{odd_tag if flip else even_tag})")
+        flip = not flip
+        cur = nxt
+    return "".join(parts)
 
 
 def build_playlist_ass_script(
@@ -1100,12 +1305,17 @@ def build_playlist_ass_script(
     *,
     duration_seconds: float,
 ) -> str:
-    """Generate a UTF-8 ASS subtitle script for the configured layout & animation."""
+    """Generate a UTF-8 ASS subtitle script with continuous motion across all animation styles."""
     dur = max(1.5, float(duration_seconds))
-    cycle_count = max(1, round(dur / 18.0)) if dur >= 18.0 else 1
+    cycle_count = max(1, round(dur / 9.0)) if dur >= 9.0 else 1
     cycle_len = dur / cycle_count
 
     pal = plan.palette
+    t_italic = -1 if plan.title_italic else 0
+    s_italic = -1 if plan.subtitle_italic else 0
+    r_italic = -1 if plan.song_italic else 0
+    r_bold = -1 if plan.song_bold else 0
+
     styles = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -1116,10 +1326,10 @@ def build_playlist_ass_script(
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: TitleGlow,{plan.title_font.family_name},{plan.title_size},&H48{pal['title_glow']},&H000000FF,&H55{pal['title_glow']},&H00000000,-1,0,0,0,100,100,2,0,1,8,0,5,30,30,30,1",
-        f"Style: TitleMain,{plan.title_font.family_name},{plan.title_size},&H00{pal['title_primary']},&H000000FF,&H00{pal['outline']},&H90000000,-1,0,0,0,100,100,2,0,1,3.2,2.5,5,30,30,30,1",
-        f"Style: Subtitle,{plan.song_font.family_name},{plan.subtitle_size},&H00{pal['subtitle']},&H000000FF,&H00{pal['outline']},&H80000000,-1,0,0,0,100,100,3,0,1,2.2,1.5,5,30,30,30,1",
-        f"Style: SongMain,{plan.song_font.family_name},{plan.song_size},&H00{pal['song_primary']},&H000000FF,&H00{pal['outline']},&H88000000,-1,0,0,0,100,100,0.4,0,1,2.2,1.8,4,30,30,30,1",
+        f"Style: TitleGlow,{plan.title_font.family_name},{plan.title_size},&H48{pal['title_glow']},&H000000FF,&H55{pal['title_glow']},&H00000000,-1,{t_italic},0,0,100,100,2,0,1,10,0,5,30,30,30,1",
+        f"Style: TitleMain,{plan.title_font.family_name},{plan.title_size},&H00{pal['title_primary']},&H000000FF,&H00{pal['outline']},&HA8000000,-1,{t_italic},0,0,100,100,2,0,1,4.0,3.0,5,30,30,30,1",
+        f"Style: Subtitle,{plan.song_font.family_name},{plan.subtitle_size},&H00{pal['subtitle']},&H000000FF,&H00{pal['outline']},&H90000000,-1,{s_italic},0,0,100,100,3,0,1,2.6,2.0,5,30,30,30,1",
+        f"Style: SongMain,{plan.song_font.family_name},{plan.song_size},&H00{pal['song_primary']},&H000000FF,&H00{pal['outline']},&HA0000000,{r_bold},{r_italic},0,0,100,100,0.7,0,1,2.8,2.2,4,30,30,30,1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -1131,25 +1341,31 @@ def build_playlist_ass_script(
         t0 = cyc * cycle_len
         t1 = dur if cyc == cycle_count - 1 else (cyc + 1) * cycle_len
         cyc_ms = max(600, int(round((t1 - t0) * 1000)))
-        fad_in = min(550, cyc_ms // 6)
-        fad_out = min(550, cyc_ms // 6)
-        mid_ms = cyc_ms // 2
+        fad_in = min(450, cyc_ms // 7)
+        fad_out = min(450, cyc_ms // 7)
         hold_end = max(fad_in + 200, cyc_ms - fad_out)
 
-        # Subtitle label (e.g. PLAYLIST)
+        # Subtitle label (e.g. PLAYLIST) pulses smoothly across the entire cycle
         if plan.subtitle_text:
             esc_sub = ass_escape_text(plan.subtitle_text.upper())
+            sub_beats = _build_periodic_transforms(
+                0,
+                cyc_ms,
+                750,
+                r"\fscx108\fscy108",
+                r"\fscx94\fscy94",
+            )
             events.append(
                 _dialogue_line(
                     1,
                     t0,
                     t1,
                     "Subtitle",
-                    f"{{\\an5\\pos({plan.subtitle_x},{plan.subtitle_y})\\fad({fad_in},{fad_out})\\fscx96\\fscy96\\t(0,{mid_ms},\\fscx103\\fscy103)\\t({mid_ms},{cyc_ms},\\fscx97\\fscy97)}}{esc_sub}",
+                    f"{{\\an5\\pos({plan.subtitle_x},{plan.subtitle_y})\\fad({fad_in},{fad_out})\\fscx95\\fscy95{sub_beats}}}{esc_sub}",
                 )
             )
 
-        # Title layer animations
+        # Title layer animations (continuous live motion across all 10 modes)
         if plan.title_text:
             active_lines = plan.title_lines or (plan.title_text,)
             esc_title = r"\N".join(ass_escape_text(ln) for ln in active_lines)
@@ -1160,67 +1376,91 @@ def build_playlist_ass_script(
             ty2 = min(CANVAS_HEIGHT - 10, plan.title_y + half_title_h)
 
             if anim == "fade_in_out":
-                events.append(
-                    _dialogue_line(
-                        0,
-                        t0,
-                        t1,
-                        "TitleGlow",
-                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in + 150},{fad_out + 150})\\blur9\\fscx97\\fscy97\\t(0,{mid_ms},\\fscx104\\fscy104\\blur12)\\t({mid_ms},{cyc_ms},\\fscx98\\fscy98\\blur8)}}{esc_title}",
+                sub_count = 2 if (t1 - t0) >= 4.0 else 1
+                sub_len = (t1 - t0) / sub_count
+                for sub_idx in range(sub_count):
+                    st0 = t0 + sub_idx * sub_len
+                    st1 = t1 if sub_idx == sub_count - 1 else (st0 + sub_len)
+                    sms = max(500, int(round((st1 - st0) * 1000)))
+                    sfad = min(650, sms // 3)
+                    pulses = _build_periodic_transforms(
+                        0, sms, max(500, sms // 2),
+                        r"\fscx108\fscy108\blur13",
+                        r"\fscx95\fscy95\blur7",
                     )
-                )
-                events.append(
-                    _dialogue_line(
-                        1,
-                        t0,
-                        t1,
-                        "TitleMain",
-                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in + 150},{fad_out + 150})}}{esc_title}",
+                    events.append(
+                        _dialogue_line(
+                            0,
+                            st0,
+                            st1,
+                            "TitleGlow",
+                            f"{{\\an5\\move({plan.title_x},{plan.title_y + 10},{plan.title_x},{plan.title_y - 10},0,{sms})\\fad({sfad},{sfad})\\blur8\\fscx94\\fscy94{pulses}}}{esc_title}",
+                        )
                     )
-                )
+                    main_pulses = _build_periodic_transforms(
+                        0, sms, max(500, sms // 2),
+                        r"\fscx107\fscy107",
+                        r"\fscx96\fscy96",
+                    )
+                    events.append(
+                        _dialogue_line(
+                            1,
+                            st0,
+                            st1,
+                            "TitleMain",
+                            f"{{\\an5\\move({plan.title_x},{plan.title_y + 10},{plan.title_x},{plan.title_y - 10},0,{sms})\\fad({sfad},{sfad})\\fscx95\\fscy95{main_pulses}}}{esc_title}",
+                        )
+                    )
             elif anim == "wave":
                 glyphs = _title_glyph_centers(plan)
-                amp = max(6.0, plan.title_size * 0.14)
+                amp = max(12.0, plan.title_size * 0.22)
                 for idx, (glyph, cx, cy) in enumerate(glyphs):
-                    phase = idx * 0.58
+                    phase = idx * 0.55
                     _append_segmented_motion_glyph(
                         events,
                         glyph=glyph,
                         t0=t0,
                         t1=t1,
-                        step_sec=0.45,
+                        step_sec=0.18,
                         pos_fn=lambda elapsed, cx=cx, cy=cy, phase=phase, amp=amp: (
                             cx,
-                            cy + amp * math.sin(2.0 * math.pi * 0.55 * elapsed - phase),
+                            cy + amp * math.sin(2.0 * math.pi * 0.65 * elapsed - phase),
                         ),
                     )
             elif anim == "bounce":
                 glyphs = _title_glyph_centers(plan)
-                amp = max(8.0, plan.title_size * 0.18)
+                amp = max(14.0, plan.title_size * 0.26)
                 for idx, (glyph, cx, cy) in enumerate(glyphs):
-                    phase = idx * 0.50
+                    phase = idx * 0.48
                     _append_segmented_motion_glyph(
                         events,
                         glyph=glyph,
                         t0=t0,
                         t1=t1,
-                        step_sec=0.35,
+                        step_sec=0.16,
                         pos_fn=lambda elapsed, cx=cx, cy=cy, phase=phase, amp=amp: (
                             cx,
-                            cy - amp * abs(math.sin(math.pi * 0.85 * elapsed - phase)),
+                            cy - amp * abs(math.sin(math.pi * 0.95 * elapsed - phase)),
                         ),
                     )
             elif anim == "zoom_pulse":
-                q1 = max(200, cyc_ms // 4)
-                q2 = max(q1 + 200, cyc_ms // 2)
-                q3 = max(q2 + 200, (cyc_ms * 3) // 4)
+                glow_beats = _build_periodic_transforms(
+                    0, cyc_ms, 700,
+                    r"\fscx114\fscy114\blur14",
+                    r"\fscx86\fscy86\blur8",
+                )
+                main_beats = _build_periodic_transforms(
+                    0, cyc_ms, 700,
+                    r"\fscx112\fscy112",
+                    r"\fscx88\fscy88",
+                )
                 events.append(
                     _dialogue_line(
                         0,
                         t0,
                         t1,
                         "TitleGlow",
-                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\blur10\\fscx76\\fscy76\\t(0,{q1},\\fscx108\\fscy108)\\t({q1},{q2},\\fscx93\\fscy93)\\t({q2},{q3},\\fscx107\\fscy107)\\t({q3},{cyc_ms},\\fscx80\\fscy80)}}{esc_title}",
+                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\blur9\\fscx86\\fscy86{glow_beats}}}{esc_title}",
                     )
                 )
                 events.append(
@@ -1229,50 +1469,71 @@ def build_playlist_ass_script(
                         t0,
                         t1,
                         "TitleMain",
-                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\fscx78\\fscy78\\t(0,{q1},\\fscx106\\fscy106)\\t({q1},{q2},\\fscx95\\fscy95)\\t({q2},{q3},\\fscx105\\fscy105)\\t({q3},{cyc_ms},\\fscx82\\fscy82)}}{esc_title}",
+                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\fscx88\\fscy88{main_beats}}}{esc_title}",
                     )
                 )
             elif anim == "char_spin_lr":
                 glyphs = _title_glyph_centers(plan)
-                step_ms = max(45, min(110, 1400 // max(1, len(glyphs))))
+                step_ms = max(40, min(95, 1100 // max(1, len(glyphs))))
+                wave_period = 2800
                 for idx, (glyph, cx, cy) in enumerate(glyphs):
-                    d1 = min(max(0, cyc_ms - 600), 80 + idx * step_ms)
-                    d2 = min(cyc_ms - 100, d1 + 480)
-                    mid_spin = (d1 + d2) // 2
-                    tags = (
-                        f"\\an5\\pos({cx:.1f},{cy:.1f})\\fad({fad_in},{fad_out})"
-                        f"\\frz0\\t({d1},{d2},\\frz360)"
-                        f"\\t({d1},{mid_spin},\\fscx118\\fscy118)\\t({mid_spin},{d2},\\fscx100\\fscy100)"
-                    )
-                    if cyc_ms > d2 + 2400:
-                        s1 = min(cyc_ms - 900, mid_ms + idx * step_ms)
-                        s2 = min(cyc_ms - 150, s1 + 460)
-                        tags += f"\\t({s1},{s2},\\frz720)"
+                    tags = f"\\an5\\pos({cx:.1f},{cy:.1f})\\fad({fad_in},{fad_out})\\frz0"
+                    angle = 0
+                    w_start = 80
+                    while w_start < cyc_ms - 550:
+                        d1 = min(cyc_ms - 450, w_start + idx * step_ms)
+                        d2 = min(cyc_ms - 80, d1 + 480)
+                        if d2 <= d1 + 60:
+                            break
+                        angle += 360
+                        mid_spin = (d1 + d2) // 2
+                        tags += (
+                            f"\\t({d1},{d2},\\frz{angle})"
+                            f"\\t({d1},{mid_spin},\\fscx122\\fscy122)\\t({mid_spin},{d2},\\fscx100\\fscy100)"
+                        )
+                        w_start += wave_period
                     events.append(_dialogue_line(1, t0, t1, "TitleMain", f"{{{tags}}}{ass_escape_text(glyph)}"))
             elif anim == "flip_3d_lr":
                 glyphs = _title_glyph_centers(plan)
-                step_ms = max(45, min(105, 1300 // max(1, len(glyphs))))
+                step_ms = max(40, min(95, 1100 // max(1, len(glyphs))))
+                wave_period = 2800
                 for idx, (glyph, cx, cy) in enumerate(glyphs):
                     d1 = min(max(0, cyc_ms - 600), 60 + idx * step_ms)
-                    d2 = min(cyc_ms - 100, d1 + 520)
+                    d2 = min(cyc_ms - 100, d1 + 500)
                     tags = (
                         f"\\an5\\pos({cx:.1f},{cy:.1f})\\fad(120,{fad_out})"
                         f"\\fry-90\\alpha&HE0&\\t({d1},{d1 + 80},\\alpha&H00&)\\t({d1},{d2},\\fry0)"
                     )
-                    if cyc_ms > d2 + 2500:
-                        s1 = min(cyc_ms - 900, mid_ms + idx * step_ms)
-                        s2 = min(cyc_ms - 150, s1 + 520)
-                        tags += f"\\t({s1},{s2},\\fry360)"
+                    angle = 0
+                    w_start = 2600
+                    while w_start < cyc_ms - 600:
+                        s1 = min(cyc_ms - 500, w_start + idx * step_ms)
+                        s2 = min(cyc_ms - 80, s1 + 520)
+                        if s2 <= s1 + 60:
+                            break
+                        angle += 360
+                        tags += f"\\t({s1},{s2},\\fry{angle})"
+                        w_start += wave_period
                     events.append(_dialogue_line(1, t0, t1, "TitleMain", f"{{{tags}}}{ass_escape_text(glyph)}"))
             elif anim == "wipe_lr_tb":
-                wipe_end = min(hold_end, 1350)
+                wipe_end = min(hold_end, 1300)
+                glow_pulse = _build_periodic_transforms(
+                    wipe_end + 100, cyc_ms - 200, 750,
+                    rf"\fscx108\fscy108\blur13\1c&H{pal['subtitle']}&",
+                    rf"\fscx97\fscy97\blur8\1c&H{pal['title_glow']}&",
+                )
+                main_pulse = _build_periodic_transforms(
+                    wipe_end + 100, cyc_ms - 200, 750,
+                    rf"\fscx107\fscy107\1c&H{pal['subtitle']}&",
+                    rf"\fscx98\fscy98\1c&H{pal['title_primary']}&",
+                )
                 events.append(
                     _dialogue_line(
                         0,
                         t0,
                         t1,
                         "TitleGlow",
-                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\blur8\\clip({tx1},{ty1},{tx1},{ty2})\\t(80,{wipe_end},\\clip({tx1},{ty1},{tx2},{ty2}))}}{esc_title}",
+                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\blur8\\clip({tx1},{ty1},{tx1},{ty2})\\t(80,{wipe_end},\\clip({tx1},{ty1},{tx2},{ty2})){glow_pulse}}}{esc_title}",
                     )
                 )
                 events.append(
@@ -1281,18 +1542,28 @@ def build_playlist_ass_script(
                         t0,
                         t1,
                         "TitleMain",
-                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\clip({tx1},{ty1},{tx1},{ty2})\\t(80,{wipe_end},\\clip({tx1},{ty1},{tx2},{ty2}))}}{esc_title}",
+                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\clip({tx1},{ty1},{tx1},{ty2})\\t(80,{wipe_end},\\clip({tx1},{ty1},{tx2},{ty2})){main_pulse}}}{esc_title}",
                     )
                 )
             elif anim == "curtain_tb_lr":
                 wipe_end = min(hold_end, 1150)
+                glow_pulse = _build_periodic_transforms(
+                    wipe_end + 100, cyc_ms - 200, 800,
+                    r"\fscx108\fscy108\blur13",
+                    r"\fscx95\fscy95\blur7",
+                )
+                main_pulse = _build_periodic_transforms(
+                    wipe_end + 100, cyc_ms - 200, 800,
+                    r"\fscx107\fscy107",
+                    r"\fscx96\fscy96",
+                )
                 events.append(
                     _dialogue_line(
                         0,
                         t0,
                         t1,
                         "TitleGlow",
-                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\blur8\\clip({tx1},{ty1},{tx2},{ty1})\\t(80,{wipe_end},\\clip({tx1},{ty1},{tx2},{ty2}))}}{esc_title}",
+                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\blur8\\clip({tx1},{ty1},{tx2},{ty1})\\t(80,{wipe_end},\\clip({tx1},{ty1},{tx2},{ty2})){glow_pulse}}}{esc_title}",
                     )
                 )
                 events.append(
@@ -1301,31 +1572,43 @@ def build_playlist_ass_script(
                         t0,
                         t1,
                         "TitleMain",
-                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\clip({tx1},{ty1},{tx2},{ty1})\\t(80,{wipe_end},\\clip({tx1},{ty1},{tx2},{ty2}))}}{esc_title}",
+                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\clip({tx1},{ty1},{tx2},{ty1})\\t(80,{wipe_end},\\clip({tx1},{ty1},{tx2},{ty2})){main_pulse}}}{esc_title}",
                     )
                 )
             elif anim == "focus_glide":
-                glide_end = min(hold_end, 900)
+                glide_end = min(hold_end, 1000)
+                focus_pulses = _build_periodic_transforms(
+                    glide_end + 120, cyc_ms - 350, 900,
+                    r"\fscx107\fscy107\blur3",
+                    r"\fscx96\fscy96\blur0",
+                )
                 events.append(
                     _dialogue_line(
                         1,
                         t0,
                         t1,
                         "TitleMain",
-                        f"{{\\an5\\move({plan.title_x},{plan.title_y - 26},{plan.title_x},{plan.title_y},0,{glide_end})\\fad({fad_in},{fad_out})\\blur14\\fscx108\\fscy108\\t(0,{glide_end},\\blur0\\fscx100\\fscy100)}}{esc_title}",
+                        f"{{\\an5\\move({plan.title_x},{plan.title_y - 26},{plan.title_x},{plan.title_y + 12},0,{cyc_ms})\\fad({fad_in},{fad_out})\\blur14\\fscx110\\fscy110\\t(0,{glide_end},\\blur0\\fscx100\\fscy100){focus_pulses}}}{esc_title}",
                     )
                 )
             else:  # neon_sway
-                q1 = max(200, cyc_ms // 4)
-                q2 = max(q1 + 200, cyc_ms // 2)
-                q3 = max(q2 + 200, (cyc_ms * 3) // 4)
+                glow_sway = _build_periodic_transforms(
+                    0, cyc_ms, 700,
+                    r"\frz6\blur15\fscx108\fscy108",
+                    r"\frz-6\blur8\fscx95\fscy95",
+                )
+                main_sway = _build_periodic_transforms(
+                    0, cyc_ms, 700,
+                    r"\frz6\fscx107\fscy107",
+                    r"\frz-6\fscx96\fscy96",
+                )
                 events.append(
                     _dialogue_line(
                         0,
                         t0,
                         t1,
                         "TitleGlow",
-                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\blur11\\frz-2\\t(0,{q1},\\frz2\\blur14)\\t({q1},{q2},\\frz-1.5\\blur9)\\t({q2},{q3},\\frz1.5\\blur14)\\t({q3},{cyc_ms},\\frz0\\blur10)}}{esc_title}",
+                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\blur11\\frz-6\\fscx96\\fscy96{glow_sway}}}{esc_title}",
                     )
                 )
                 events.append(
@@ -1334,18 +1617,18 @@ def build_playlist_ass_script(
                         t0,
                         t1,
                         "TitleMain",
-                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\frz-2\\t(0,{q1},\\frz2)\\t({q1},{q2},\\frz-1.5)\\t({q2},{q3},\\frz1.5)\\t({q3},{cyc_ms},\\frz0)}}{esc_title}",
+                        f"{{\\an5\\pos({plan.title_x},{plan.title_y})\\fad({fad_in},{fad_out})\\frz-6\\fscx96\\fscy96{main_sway}}}{esc_title}",
                     )
                 )
 
-        # Song rows (sequentially animated per column and top-to-bottom)
+        # Song rows (sequentially revealed & continuously animated all cycle long)
         for col_idx, align_an, anchor_x, y_top, row_step, max_col_w, rows in plan.song_columns:
-            stagger = max(70, min(190, 1800 // max(1, len(rows))))
-            col_start_offset = col_idx * 160
+            stagger = max(65, min(160, 1400 // max(1, len(rows))))
+            col_start_offset = col_idx * 140
             for r_idx, row_text in enumerate(rows):
                 ry = y_top + r_idx * row_step
                 esc_row = ass_escape_text(row_text)
-                delay = min(max(0, cyc_ms - 800), col_start_offset + r_idx * stagger)
+                delay = min(max(0, cyc_ms - 900), col_start_offset + r_idx * stagger)
                 if align_an == 6:
                     rx1 = max(10, anchor_x - max_col_w - 20)
                     rx2 = min(CANVAS_WIDTH - 10, anchor_x + 20)
@@ -1356,84 +1639,114 @@ def build_playlist_ass_script(
                 ry2 = min(CANVAS_HEIGHT - 10, ry + round(row_step * 0.52))
 
                 if anim in ("wipe_lr_tb", "curtain_tb_lr"):
-                    w_end = min(cyc_ms - 120, delay + 680)
-                    if anim == "wipe_lr_tb":
-                        clip0 = f"({rx2},{ry1},{rx2},{ry2})" if align_an == 6 else f"({rx1},{ry1},{rx1},{ry2})"
-                    else:
-                        clip0 = f"({rx1},{ry1},{rx2},{ry1})"
+                    w_end = min(cyc_ms - 350, delay + 620)
+                    clip0 = (
+                        (f"({rx2},{ry1},{rx2},{ry2})" if align_an == 6 else f"({rx1},{ry1},{rx1},{ry2})")
+                        if anim == "wipe_lr_tb"
+                        else f"({rx1},{ry1},{rx2},{ry1})"
+                    )
+                    wave_start = min(cyc_ms - 250, w_end + 80 + r_idx * 70)
+                    karaoke_wave = _build_periodic_transforms(
+                        wave_start, cyc_ms - 180, 700,
+                        rf"\fscx106\fscy106\1c&H{pal['subtitle']}&",
+                        rf"\fscx98\fscy98\1c&H{pal['song_primary']}&",
+                    )
                     events.append(
                         _dialogue_line(
                             1,
                             t0,
                             t1,
                             "SongMain",
-                            f"{{\\an{align_an}\\pos({anchor_x},{ry})\\fad(120,{fad_out})\\clip{clip0}\\t({delay},{w_end},\\clip({rx1},{ry1},{rx2},{ry2}))}}{esc_row}",
+                            f"{{\\an{align_an}\\pos({anchor_x},{ry})\\fad(120,{fad_out})\\clip{clip0}\\t({delay},{w_end},\\clip({rx1},{ry1},{rx2},{ry2})){karaoke_wave}}}{esc_row}",
                         )
                     )
                 elif anim in ("wave", "bounce"):
-                    amp = max(2.5, plan.song_size * 0.11)
+                    amp_y = max(4.0, plan.song_size * 0.16)
+                    amp_x = max(7.0, plan.song_size * 0.25)
                     _append_segmented_motion_glyph(
                         events,
                         glyph=row_text,
                         t0=t0,
                         t1=t1,
-                        step_sec=0.65,
+                        step_sec=0.24,
                         style="SongMain",
-                        pos_fn=lambda elapsed, ax=anchor_x, ry=ry, p=(r_idx * 0.45 + col_idx * 0.8), amp=amp, bounce=(anim == "bounce"): (
-                            ax,
-                            ry - amp * abs(math.sin(math.pi * 0.65 * elapsed - p))
+                        align_an=align_an,
+                        pos_fn=lambda elapsed, ax=anchor_x, ry=ry, p=(r_idx * 0.48 + col_idx * 0.8), amp_x=amp_x, amp_y=amp_y, bounce=(anim == "bounce"), is_right=(align_an == 6): (
+                            ax + ((-1 if is_right else 1) * amp_x * abs(math.sin(math.pi * 0.65 * elapsed - p)))
                             if bounce
-                            else ry + amp * math.sin(2.0 * math.pi * 0.45 * elapsed - p),
+                            else ax + (amp_x * 0.65 * math.sin(2.0 * math.pi * 0.45 * elapsed - p)),
+                            ry - amp_y * abs(math.sin(math.pi * 0.65 * elapsed - p))
+                            if bounce
+                            else ry + amp_y * math.sin(2.0 * math.pi * 0.45 * elapsed - p),
                         ),
-                        extra_tags=f"\\an{align_an}",
                     )
                 elif anim == "zoom_pulse":
-                    z_end = min(cyc_ms - 250, delay + 550)
-                    z_mid = min(cyc_ms - 120, max(z_end + 300, mid_ms + r_idx * 70))
+                    pulse_start = min(cyc_ms - 350, delay + 120)
+                    row_beats = _build_periodic_transforms(
+                        pulse_start, cyc_ms - 160, 720,
+                        rf"\fscx108\fscy108\1c&H{pal['subtitle']}&",
+                        rf"\fscx93\fscy93\1c&H{pal['song_primary']}&",
+                    )
                     events.append(
                         _dialogue_line(
                             1,
                             t0,
                             t1,
                             "SongMain",
-                            f"{{\\an{align_an}\\pos({anchor_x},{ry})\\fad(150,{fad_out})\\fscx86\\fscy86\\t({delay},{z_end},\\fscx104\\fscy104)\\t({z_end},{z_mid},\\fscx97\\fscy97)\\t({z_mid},{cyc_ms},\\fscx101\\fscy101)}}{esc_row}",
+                            f"{{\\an{align_an}\\pos({anchor_x},{ry})\\fad(150,{fad_out})\\fscx90\\fscy90{row_beats}}}{esc_row}",
                         )
                     )
                 elif anim in ("char_spin_lr", "flip_3d_lr"):
-                    s_end = min(cyc_ms - 120, delay + 480)
-                    tag = "\\frz-6\\t({d},{e},\\frz0)" if anim == "char_spin_lr" else "\\fry-75\\t({d},{e},\\fry0)"
+                    s_end = min(cyc_ms - 300, delay + 480)
+                    intro = f"\\frz-8\\t({delay},{s_end},\\frz0)" if anim == "char_spin_lr" else f"\\fry-75\\t({delay},{s_end},\\fry0)"
+                    ripple_start = min(cyc_ms - 250, s_end + 120 + (r_idx % 4) * 90)
+                    ripple = _build_periodic_transforms(
+                        ripple_start, cyc_ms - 180, 750,
+                        rf"\frz1.8\fscx105\fscy105\1c&H{pal['subtitle']}&" if anim == "char_spin_lr" else rf"\fry18\fscx105\fscy105\1c&H{pal['subtitle']}&",
+                        rf"\frz-1.2\fscx98\fscy98\1c&H{pal['song_primary']}&" if anim == "char_spin_lr" else rf"\fry0\fscx98\fscy98\1c&H{pal['song_primary']}&",
+                    )
                     events.append(
                         _dialogue_line(
                             1,
                             t0,
                             t1,
                             "SongMain",
-                            f"{{\\an{align_an}\\pos({anchor_x},{ry})\\alpha&HE0&\\fad(120,{fad_out})\\t({delay},{min(cyc_ms - 80, delay + 220)},\\alpha&H00&){tag.format(d=delay, e=s_end)}}}{esc_row}",
+                            f"{{\\an{align_an}\\pos({anchor_x},{ry})\\alpha&HE0&\\fad(120,{fad_out})\\t({delay},{min(cyc_ms - 100, delay + 220)},\\alpha&H00&){intro}{ripple}}}{esc_row}",
                         )
                     )
                 elif anim == "focus_glide":
-                    g_end = min(cyc_ms - 120, delay + 580)
+                    g_end = min(cyc_ms - 350, delay + 580)
                     dx = 26 if align_an == 6 else -26
+                    drift_x = -8 if align_an == 6 else 8
+                    blur_pulses = _build_periodic_transforms(
+                        g_end + 120, cyc_ms - 200, 850,
+                        r"\fscx105\fscy105\blur2",
+                        r"\fscx97\fscy97\blur0",
+                    )
                     events.append(
                         _dialogue_line(
                             1,
                             t0,
                             t1,
                             "SongMain",
-                            f"{{\\an{align_an}\\move({anchor_x + dx},{ry},{anchor_x},{ry},{delay},{g_end})\\fad(140,{fad_out})\\blur8\\t({delay},{g_end},\\blur0)}}{esc_row}",
+                            f"{{\\an{align_an}\\move({anchor_x + dx},{ry},{anchor_x + drift_x},{ry},{delay},{cyc_ms})\\fad(140,{fad_out})\\blur8\\t({delay},{g_end},\\blur0){blur_pulses}}}{esc_row}",
                         )
                     )
                 else:  # fade_in_out, neon_sway
-                    pulse_t1 = min(cyc_ms - 300, delay + 480)
-                    pulse_t2 = min(cyc_ms - 150, max(pulse_t1 + 400, mid_ms + r_idx * 90))
-                    sway_tag = "\\frz-0.8\\t(0,{m},\\frz0.8)\\t({m},{e},\\frz0)".format(m=mid_ms, e=cyc_ms) if anim == "neon_sway" else ""
+                    fade_start = min(cyc_ms - 350, delay + 260)
+                    sway_seq = _build_periodic_transforms(
+                        fade_start, cyc_ms - 160, 720,
+                        rf"\frz2.5\fscx106\fscy106\1c&H{pal['subtitle']}&" if anim == "neon_sway" else rf"\fscx106\fscy106\1c&H{pal['subtitle']}&",
+                        rf"\frz-2.5\fscx96\fscy96\1c&H{pal['song_primary']}&" if anim == "neon_sway" else rf"\fscx96\fscy96\1c&H{pal['song_primary']}&",
+                    )
+                    init_rot = r"\frz-2.5" if anim == "neon_sway" else ""
                     events.append(
                         _dialogue_line(
                             1,
                             t0,
                             t1,
                             "SongMain",
-                            f"{{\\an{align_an}\\pos({anchor_x},{ry})\\alpha&HE8&\\fad(150,{fad_out})\\t({delay},{pulse_t1},\\alpha&H00&\\1c&H{pal['subtitle']}&)\\t({pulse_t1},{pulse_t2},\\1c&H{pal['song_primary']}&){sway_tag}}}{esc_row}",
+                            f"{{\\an{align_an}\\pos({anchor_x},{ry})\\alpha&HE8&\\fad(150,{fad_out})\\t({delay},{min(cyc_ms - 200, delay + 360)},\\alpha&H00&){init_rot}{sway_seq}}}{esc_row}",
                         )
                     )
 
@@ -1793,9 +2106,12 @@ def compose_master_playlist_video(
 
         if singer_file is not None and plan is not None and plan.singer_placement is not None:
             sp = plan.singer_placement
+            sc_w = sp.scaled_width or sp.width
+            sc_h = sp.scaled_height or sp.height
+            crop_expr = f",crop={sp.width}:{sp.height}:{sp.crop_x}:{sp.crop_y}" if (sc_w != sp.width or sc_h != sp.height) else ""
             inputs += ["-loop", "1", "-framerate", str(CANVAS_FPS), "-i", str(singer_file)]
             filters.append(
-                f"[{input_idx}:v:0]fps={CANVAS_FPS},scale={sp.width}:{sp.height},setsar=1,format=rgba,split[sfg][ssh_src]"
+                f"[{input_idx}:v:0]fps={CANVAS_FPS},scale={sc_w}:{sc_h}{crop_expr},setsar=1,format=rgba,split[sfg][ssh_src]"
             )
             filters.append(
                 "[ssh_src]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.42,boxblur=8:2[ssh]"

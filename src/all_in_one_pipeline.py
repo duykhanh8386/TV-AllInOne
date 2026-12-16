@@ -235,6 +235,7 @@ def _compose_signature(settings: dict[str, Any], item: dict[str, Any] | None = N
     singer_path = str(it.get("singer_cutout_path") or "")
     has_singer = bool(singer_path and Path(singer_path).is_file())
     payload = {
+        "composer_version": 3,
         "source_video_folder": normalize_path(str(settings.get("source_video_folder") or "")),
         "effect_folders": active_effect_folders(settings.get("effect_folders")),
         "overlay_title": resolved["title"],

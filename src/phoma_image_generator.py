@@ -111,10 +111,12 @@ MASTER_JSON_SYSTEM_PROMPT = (
 DEFAULT_SEO_PROMPT = '"{mp3_name}" hãy cho tôi 1 title và 1 mô tả mới tối ưu SEO và CTR nhất'
 SINGER_CUTOUT_PROMPT = (
     "[MASTER IMAGE CUTOUT DIRECTIVE]\n"
-    "Tách riêng ca sĩ / nhân vật chính trong ảnh thumbnail đính kèm ra khỏi nền "
+    "Tách riêng ca sĩ / nhóm ca sĩ / nhân vật chính trong ảnh thumbnail đính kèm ra khỏi nền "
     "(xóa phông, xóa hoàn toàn nền cảnh vật, xóa toàn bộ chữ và logo).\n"
     "Yêu cầu bắt buộc:\n"
-    "- Giữ nguyên 100% khuôn mặt, mái tóc, trang phục, nhạc cụ/micro (nếu đang cầm), "
+    "- Căn khung cận cảnh / bán thân (waist-up hero portrait) thật lớn, chủ thể chiếm 85-95% diện tích khung ảnh PNG, "
+    "KHÔNG thu nhỏ đứng xa hay chừa viền trống thừa.\n"
+    "- Giữ nguyên 100% khuôn mặt, mái tóc, mũ, trang phục, nhạc cụ/micro (nếu đang cầm), "
     "ánh sáng và thần thái của ca sĩ/nhân vật, đường viền tách mượt sạch.\n"
     "- Xuất ảnh PNG nền trong suốt thật sự (true transparent PNG background, alpha = 0). "
     "KHÔNG vẽ ô caro (checkerboard), KHÔNG đổ nền trắng/đen/màu, KHÔNG chèn bất kỳ chữ hay khung viền nào."
