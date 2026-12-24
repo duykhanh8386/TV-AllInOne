@@ -227,18 +227,69 @@ class UpdateAudioModule(IModule):
             # subsequent track verification synchronous for our caller.
             if progress is not None:
                 progress["status"] = "registering"
+            used_cached_token = self._has_cached_session_token(channel_info)
             session_token = self._get_session_token(channel_info)
-            res = self._update(
-                video_id=id_video,
-                scotty_resource_id=scotty_resource_id,
-                channel_info=channel_info,
-                session_token=session_token,
-                cookie_string=cookie_string,
-                language=language,
-                session=session,
-                audio_content_type=audio_content_type,
-                progress=progress,
-            )
+            try:
+                res = self._update(
+                    video_id=id_video,
+                    scotty_resource_id=scotty_resource_id,
+                    channel_info=channel_info,
+                    session_token=session_token,
+                    cookie_string=cookie_string,
+                    language=language,
+                    session=session,
+                    audio_content_type=audio_content_type,
+                    progress=progress,
+                )
+            except AudioUpdateError as exc:
+                msg = str(exc).casefold()
+                is_expired = exc.status_code == 401 or (
+                    exc.status_code in {400, 403}
+                    and "channel not permitted" not in msg
+                    and any(
+                        marker in msg
+                        for marker in (
+                            "session token",
+                            "sessioninfo",
+                            "unauthenticated",
+                            "invalid authentication",
+                            "reauth",
+                        )
+                    )
+                )
+                if not (used_cached_token and is_expired):
+                    raise
+                self.invalidate_session_token_cache(
+                    channel_id,
+                    rejected_token=session_token,
+                    clear_browser_cooldown=False,
+                )
+                fresh_token = self._get_session_token(channel_info)
+                if not fresh_token or fresh_token == session_token:
+                    raise
+                try:
+                    from src.channel_store import channel_store
+
+                    if channel_store.is_initialized():
+                        reloaded = get_channels_info(channel_id)
+                        if reloaded is not None:
+                            channel_info = reloaded
+                            cookie_string = "; ".join(
+                                [f"{cookie['name']}={cookie['value']}" for cookie in channel_info.cookies]
+                            )
+                except Exception:
+                    pass
+                res = self._update(
+                    video_id=id_video,
+                    scotty_resource_id=scotty_resource_id,
+                    channel_info=channel_info,
+                    session_token=fresh_token,
+                    cookie_string=cookie_string,
+                    language=language,
+                    session=session,
+                    audio_content_type=audio_content_type,
+                    progress=progress,
+                )
             if res == 409:
                 if self._has_audio_track(
                     id_video, channel_id, language,
@@ -630,10 +681,18 @@ class UpdateAudioModule(IModule):
         )
         if not unique_track_ids:
             return 200
-        channel_info = get_channels_info(channel_id); url = "https://studio.youtube.com/youtubei/v1/creator/delete_audio_track?alt=json"; cookie_string = "; ".join([f"{cookie['name']}={cookie['value']}" for cookie in channel_info.cookies]); session_token = self._get_session_token(channel_info); headers = {"Host": "studio.youtube.com", "Cookie": cookie_string, "Authorization": studio_authorization_header(channel_info.cookies), "Content-Type": "application/json", "Origin": "https://studio.youtube.com", "Referer": f"https://studio.youtube.com/video/{id_video}/translations", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"}
+        channel_info = get_channels_info(channel_id)
+        url = "https://studio.youtube.com/youtubei/v1/creator/delete_audio_track?alt=json"
         for track_id in unique_track_ids:
-            payload = {"videoId": id_video, "audioTrackId": track_id, "unpublishTrack": False, "context": {"client": {"clientName": 62, "clientVersion": "1.20250902.04.00", "hl": "en", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 1920, "screenHeightPoints": 945, "screenPixelDensity": 1, "screenDensityFloat": 1}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": "AWSNWa3PV1e-JQRiHlmMmNXCMA9Kt6en05uq7bbw9WnQgnJdNT8RNsEfMheyglxoOPf_TMIzUzU80CM9khDsuy6zp2Uz9ROtcC5RGvGrdEkSa_rIL5z6FDB2wAAYVWg=", "sessionInfo": {"token": session_token}}, "user": {"onBehalfOfUser": channel_info.delegated_session_id, "delegationContext": {"externalChannelId": channel_info.id, "roleType": {"channelRoleType": channel_info.role}}, "serializedDelegationContext": self._serialized_delegation_context(channel_info)}, "clientScreenNonce": "7nFa5dcSfcGGJAJS"}}
-            response = post_with_stop(url, headers=headers, json=payload)
+            def build_request(active_channel, session_token: str, track_id=track_id):
+                cookie_string = "; ".join([f"{cookie['name']}={cookie['value']}" for cookie in active_channel.cookies])
+                headers = {"Host": "studio.youtube.com", "Cookie": cookie_string, "Authorization": studio_authorization_header(active_channel.cookies), "Content-Type": "application/json", "Origin": "https://studio.youtube.com", "Referer": f"https://studio.youtube.com/video/{id_video}/translations", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"}
+                payload = {"videoId": id_video, "audioTrackId": track_id, "unpublishTrack": False, "context": {"client": {"clientName": 62, "clientVersion": "1.20250902.04.00", "hl": "en", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 1920, "screenHeightPoints": 945, "screenPixelDensity": 1, "screenDensityFloat": 1}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": "AWSNWa3PV1e-JQRiHlmMmNXCMA9Kt6en05uq7bbw9WnQgnJdNT8RNsEfMheyglxoOPf_TMIzUzU80CM9khDsuy6zp2Uz9ROtcC5RGvGrdEkSa_rIL5z6FDB2wAAYVWg=", "sessionInfo": {"token": session_token}}, "user": {"onBehalfOfUser": active_channel.delegated_session_id, "delegationContext": {"externalChannelId": active_channel.id, "roleType": {"channelRoleType": active_channel.role}}, "serializedDelegationContext": self._serialized_delegation_context(active_channel)}, "clientScreenNonce": "7nFa5dcSfcGGJAJS"}}
+                return url, headers, payload
+
+            response = self._post_studio_with_token_retry(
+                channel_info, build_request, post_fn=post_with_stop
+            )
             if response.status_code != 200:
                 raise AudioUpdateError(
                     _youtube_error_message(response, "xóa audio track"),
@@ -685,11 +744,16 @@ class UpdateAudioModule(IModule):
             return {"videoTranslations": [], "audioTracks": []}
         url = "https://studio.youtube.com/youtubei/v1/crowdsourcing/get_video_translations?alt=json"
         channel_info = get_channels_info(channel_id)
-        cookie_string = "; ".join([f"{cookie['name']}={cookie['value']}" for cookie in channel_info.cookies])
-        session_token = self._get_session_token(channel_info)
-        headers = {"Host": "studio.youtube.com", "Cookie": cookie_string, "Authorization": studio_authorization_header(channel_info.cookies), "Content-Type": "application/json", "Origin": "https://studio.youtube.com", "Referer": f"https://studio.youtube.com/video/{video_ids[0]}/translations", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"}
-        payload = {"context": {"client": {"clientName": 62, "clientVersion": "1.20260924.00.01", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_LIGHT", "screenWidthPoints": 1920, "screenHeightPoints": 945, "screenPixelDensity": 1, "screenDensityFloat": 1}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": self.EATS, "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": channel_info.delegated_session_id, "delegationContext": {"externalChannelId": channel_info.id, "roleType": {"channelRoleType": channel_info.role}}, "serializedDelegationContext": self._serialized_delegation_context(channel_info)}, "clientScreenNonce": self.CLIENT_SCREEN_NONCE}, "videoIds": video_ids, "filters": ["TRANSLATION_FILTER_DRAFT", "TRANSLATION_FILTER_PUBLISHED"], "fetchAloudData": False, "fetchAutoDubbingData": False, "fetchAutoDubbingAsrData": False, "fetchBulkActionsStatus": False, "fetchDataFromInternalService": False}
-        response = post_with_stop(url, headers=headers, json=payload)
+
+        def build_request(active_channel, session_token: str):
+            cookie_string = "; ".join([f"{cookie['name']}={cookie['value']}" for cookie in active_channel.cookies])
+            headers = {"Host": "studio.youtube.com", "Cookie": cookie_string, "Authorization": studio_authorization_header(active_channel.cookies), "Content-Type": "application/json", "Origin": "https://studio.youtube.com", "Referer": f"https://studio.youtube.com/video/{video_ids[0]}/translations", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"}
+            payload = {"context": {"client": {"clientName": 62, "clientVersion": "1.20260924.00.01", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_LIGHT", "screenWidthPoints": 1920, "screenHeightPoints": 945, "screenPixelDensity": 1, "screenDensityFloat": 1}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": self.EATS, "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": active_channel.delegated_session_id, "delegationContext": {"externalChannelId": active_channel.id, "roleType": {"channelRoleType": active_channel.role}}, "serializedDelegationContext": self._serialized_delegation_context(active_channel)}, "clientScreenNonce": self.CLIENT_SCREEN_NONCE}, "videoIds": video_ids, "filters": ["TRANSLATION_FILTER_DRAFT", "TRANSLATION_FILTER_PUBLISHED"], "fetchAloudData": False, "fetchAutoDubbingData": False, "fetchAutoDubbingAsrData": False, "fetchBulkActionsStatus": False, "fetchDataFromInternalService": False}
+            return url, headers, payload
+
+        response = self._post_studio_with_token_retry(
+            channel_info, build_request, post_fn=post_with_stop
+        )
         if response.status_code != 200:
             raise AudioUpdateError(
                 _youtube_error_message(response, "đọc danh sách audio track"),

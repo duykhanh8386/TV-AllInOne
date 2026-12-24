@@ -195,13 +195,27 @@ def sort_registry_actions(actions: list[dict], entries: dict, video_ids) -> None
     ))
 
 
-def build_registry_recovery_plan(payload: dict, entries: dict, video_ids, audio_types, now: float):
+def build_registry_recovery_plan(
+    payload: dict,
+    entries: dict,
+    video_ids,
+    audio_types,
+    now: float,
+    *,
+    force_live_check: bool = False,
+):
     actions, unreadable, observations = [], set(), {}
     for kind in audio_types:
         selected = {}
         reverify_ids = set()
         for video_id in video_ids:
             entry = entries[video_id]
+            if force_live_check:
+                if description_languages(entry):
+                    reverify_ids.add(video_id)
+                    selected[video_id] = dict(entry)
+                    selected[video_id][track_state_prefix(kind) + "_completed_languages"] = []
+                continue
             if audio_work_due(entry, now, kind) or (kind == "dubbed" and "descriptive" in audio_types
                                                    and description_work_due(entry, now)):
                 if completed_reverify_due(entry, now, kind):

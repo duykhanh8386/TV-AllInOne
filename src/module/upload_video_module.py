@@ -226,38 +226,41 @@ class UploadVideoModule(IModule):
         channel_info = get_channels_info(channel_id)
         if not channel_info:
             raise Exception(f"Không tìm thấy kênh: {channel_id}")
-        session_token = self._get_session_token(channel_info)
-        channel_info = get_channels_info(channel_id)
-        cookie_string = channel_info.cookie_string()
-        context = self._build_context(
-            channel_info.id, channel_info.role, channel_info.delegated_session_id,
-            client_version="1.20260708.06.00", hl="vi",
-            extra_request_fields={
-                "attestationResponseData": {"challenge": channel_info.challenge, "webResponse": channel_info.botguardResponse},
-                "sessionInfo": {"token": session_token},
-            },
+        def build_request(active_channel, session_token: str):
+            cookie_string = active_channel.cookie_string()
+            context = self._build_context(
+                active_channel.id, active_channel.role, active_channel.delegated_session_id,
+                client_version="1.20260708.06.00", hl="vi",
+                extra_request_fields={
+                    "attestationResponseData": {"challenge": active_channel.challenge, "webResponse": active_channel.botguardResponse},
+                    "sessionInfo": {"token": session_token},
+                },
+            )
+            payload = {
+                "channelId": active_channel.id,
+                "resourceId": {"scottyResourceId": {"id": scotty_resource_id}},
+                "frontendUploadId": frontend_upload_id,
+                "initialMetadata": {
+                    "title": {"newTitle": _sanitize_title(title)}, "privacy": {"newPrivacy": privacy},
+                    "draftState": {"isDraft": is_draft}, "description": {"newDescription": description or ""},
+                    "tags": {"newTags": tags or []},
+                },
+                "contentLevelProtection": {"enableRequiresContentLevelProtection": False},
+                "context": context, "presumedShort": False,
+            }
+            headers = {
+                "Host": "studio.youtube.com", "Cookie": cookie_string,
+                "Authorization": studio_authorization_header(active_channel.cookies), "Content-Type": "application/json",
+                "Origin": "https://studio.youtube.com", "X-Origin": "https://studio.youtube.com",
+                "Referer": "https://studio.youtube.com/", "User-Agent": _USER_AGENT, "X-Goog-AuthUser": "0",
+                "X-Youtube-Client-Name": "62", "X-Youtube-Client-Version": "1.20260708.06.00",
+            }
+            url = "https://studio.youtube.com/youtubei/v1/upload/createvideo?alt=json"
+            return url, headers, payload
+
+        response = self._post_studio_with_token_retry(
+            channel_info, build_request, post_fn=post_with_stop
         )
-        payload = {
-            "channelId": channel_info.id,
-            "resourceId": {"scottyResourceId": {"id": scotty_resource_id}},
-            "frontendUploadId": frontend_upload_id,
-            "initialMetadata": {
-                "title": {"newTitle": _sanitize_title(title)}, "privacy": {"newPrivacy": privacy},
-                "draftState": {"isDraft": is_draft}, "description": {"newDescription": description or ""},
-                "tags": {"newTags": tags or []},
-            },
-            "contentLevelProtection": {"enableRequiresContentLevelProtection": False},
-            "context": context, "presumedShort": False,
-        }
-        headers = {
-            "Host": "studio.youtube.com", "Cookie": cookie_string,
-            "Authorization": studio_authorization_header(channel_info.cookies), "Content-Type": "application/json",
-            "Origin": "https://studio.youtube.com", "X-Origin": "https://studio.youtube.com",
-            "Referer": "https://studio.youtube.com/", "User-Agent": _USER_AGENT, "X-Goog-AuthUser": "0",
-            "X-Youtube-Client-Name": "62", "X-Youtube-Client-Version": "1.20260708.06.00",
-        }
-        url = "https://studio.youtube.com/youtubei/v1/upload/createvideo?alt=json"
-        response = post_with_stop(url, headers=headers, json=payload)
         if response.status_code != 200:
             raise Exception(f"createvideo thất bại: HTTP {response.status_code}: {response.text[:300]}")
         data = response.json()

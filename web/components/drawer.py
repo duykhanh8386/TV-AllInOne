@@ -590,16 +590,22 @@ def create_drawer():
                             )
                     elif status.get("monitor_running"):
                         finished_at = status.get("last_cycle_finished_at")
+                        next_run_at = status.get("next_scheduled_run_at")
+                        next_label = (
+                            f"Lượt tiếp {time.strftime('%H:%M', time.localtime(next_run_at))}"
+                            if next_run_at
+                            else "Lịch quét: 07:00 & 23:00"
+                        )
                         if finished_at:
                             error_count = int(status.get("failed") or 0) + int(
                                 status.get("captions_failed") or 0
                             )
                             idle_summary = (
-                                f"Quét cuối {time.strftime('%H:%M', time.localtime(finished_at))} · "
+                                f"{next_label} · Cuối {time.strftime('%H:%M', time.localtime(finished_at))} · "
                                 f"sửa {status.get('repaired', 0)} · lỗi {error_count}"
                             )
                         else:
-                            idle_summary = "Đang chờ vòng quét đầu"
+                            idle_summary = f"Lịch 07:00 & 23:00 · {next_label}"
                         with ui.column().classes(
                             "app-sidebar-pill app-sidebar-pill--ok app-sidebar-pill--clickable gap-0.5 mt-1"
                         ).on("click", open_recovery_details).tooltip(
@@ -658,7 +664,7 @@ def create_drawer():
                     recovery_activity_state["notified_start"] = False
                 if active and not recovery_activity_state["notified_start"]:
                     ui.notify(
-                        "Đang quét audio liên tục và kiểm tra phụ đề vừa đăng...",
+                        "Đang chạy lượt quét Auto Registry theo lịch (07:00 / 23:00)...",
                         type="info",
                         timeout=3000,
                     )

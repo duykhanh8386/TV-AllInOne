@@ -8,8 +8,9 @@ import requests
 from loguru import logger
 from src.module.model import ChannelInfo, Video, VideoType, extract_video_view_count
 from src.utils import get_channels_info
-from src.task_runtime import post_with_stop
+from src.task_runtime import TaskStopped, post_with_stop, wait_interruptibly
 from src.youtube_auth import (
+    MissingSapisidCookieError,
     sapisid_cookie_fingerprint,
     studio_authorization_header,
 )
@@ -95,10 +96,18 @@ class IModule(ABC):
     EATS = "AXAuXyagZ24uKnNz0kYZbLTt32KGDRxhKqK2ns7At7Rkxw4UXW19g-oH1ng4py8No7EiqwNid9eQAFhJ7_8XJFiitSaWQdlXlG7nmJStO8tVWrrAAQ=="; CLIENT_SCREEN_NONCE = "8Z1g2AhnbTXfVuBp"; CHALLENGE = "a=6&a2=3&b=UAAoAmaAwwDIrKcvn9_rgzH-Jr4&c=1746756602&d=62&e3=UCAICychz3FdwEAyD6Rv-IRQ&c1a=1&hh=PSyUV3k8pO-Z9_6qmFQtKyKipjuIekgJtEtZvvmqpn0"; BOT_GUARD_RESPONSE = "$euU55b1RAAbvRbg0z0XewMv_S0uMtXGnADQBEArZ1HMQG4pgLXVbdPcdDixwJ1GZIjKtUDtG9tZmNJbg9W0ElVuifwYo-lT9CfcGMbryngAAACzOAAAA8fQBB-IASY3N5JAhIeAY5HKAdoI0yEECI_IJZ-vRui2z4nzlEoLB50R2iz607ou69KS463F-Ncivzmqmrurv2jJXSyl-d0TbLu7WaW-WEbsFBG4ZglwEBE_ccLro1tMinuYe2g0-E842CWJroVmf6sc716sKgXbH8XKn5WXsRjXqeuVHSZ8g-ds5FQLBMCLVRU7zVhpijepG729n8mztRnv3IuDL4sWycDhphf0IyIxPhQ_vVeuwX9En5nue0pZjeNetiMIFmI1acJDq474vIS9dU6XDknDze6gN0QbjXWrsYMYyO1zj5sMiLShfljFfCp7dp2f0LHOmAPGJdklHWgMXIYOmZW2wDi5FmcZBK12hx4YUrtMxXtXv1l6BJftZCzR0apgb5kDcR56jtHzxQCGp4kaNPV5SLO4oUV7vlkUCL2yc_a9seNhRnDeIM3ToQYRv7M1nQpPDfeiFaP4-X3WtlvdNFit_0UQV8BYImVdnnTdulniHz2roAg3PoMhtLT0QFUE5UfE6gupz1A35kHrb9UAqMtAgC0JSEI9Hn2m64wviQH5YyOoYlxNIGYz7vFGDqXX_yquJ57zosGcmgGwPulJjh_cUOBXjnwGRFAgTdvHkaIcwQNmWdJUWT4yxhy7-9AsLAravJUjygijZfajXrVEd9Dhv2GvyKSDGO_8WCunYImbXNy6bjfdO31HD9B0Bb9Yaqsyq3TFlUy1giqhdDJKRVZ2fQpjIKApaXITB-uLJQfleS6VVCKeMfwrtty056wlNQVuWuaQ8-XqDgOJclKHt8wOEMSEBEpwVc5ocBjEZ-wBLiorr7G1q66Ulp-HF4_Iwh7xUULUhH1M5FupXG93XQY9AR1M-MWeqQ07AIJ7FKGthd0wLuTavQ-1xQrymxWULSIuyaC7hpQxf1cIVh7EE2YrOhKVBowEe1LnFCUgCGXPBOd9TrQnkGLyKcYAOwzWdII7Zl5RPfHmPLUyk-niJ1Ygey4Dhmxzv9g8udrOvGr9mZDtIjKr-1z1cl-W2lDXWuRjfiRYNgOhPQOCXq21ULvlEOtR-9C2EVIABVXd14rGtJzsuXUwnr6CD29Odm64nbRPCa3leXuz1pOR1QOi0984sblJ0B_lRIGiXVd4RoUewatihEyzSGg2MFV1k2CdYrxK_yfv0hCHWc-JmixNmWFjXp7PrQvD3NMWZlb5Wb9J1mgl6nnxT7gPGo07xvYpiRBRwA6HU7QFcnP7yYsekWGXte5Sk3QJsu2m1lWpp-R9jiqpfw6Qf8zjwDVgbjXaq7pkrCyJIZeiBgDEWow2IbKa0GlRPuvmxLj3QToOjqCCqCXAtRiYGJzeyH0dd6HdIaJckCHYE1KiWp1SifXILE9TwQs2izR55MteVSZ_D9k3n0GBNnJXhUv5LREKWCFo5i0IgFMIFUEYA9uAaA_KPIxbfNYwy5VL6GvHFctg8RdHvZb6-ZYpieMTnkT2srMF20Yh148zsAIoZ3Z6J6upgwljNeHqOUXYVtIORaPUt7Sq54x67YZ7eVKU1-eA-qpqqAJ9jfTXjalxYRe2RbScWuluGr7lfL4vT5CL_ySttj-4doOtBJgVW4YRkhKjicZpBZg_uZizhgzB3Q7Q"
     pass
 
-    _SESSION_TOKEN_TTL_SECONDS = 120.0
+    _SESSION_TOKEN_TTL_SECONDS = 6 * 60 * 60.0
+    _BROWSER_REFRESH_COOLDOWN_SECONDS = 15 * 60.0
+    _ACCOUNT_REAUTH_MIN_INTERVAL_SECONDS = 2.0
+    _SESSION_TOKEN_FUTURE_SKEW_SECONDS = 60.0
+    _MAX_REJECTED_TOKENS_PER_CHANNEL = 16
     _SESSION_TOKEN_CACHE: dict[tuple[str, ...], tuple[str, float]] = {}
     _SESSION_TOKEN_CACHE_LOCK = threading.RLock()
     _SESSION_TOKEN_FETCH_LOCKS: dict[tuple[str, ...], threading.Lock] = {}
+    _ACCOUNT_REAUTH_LOCKS: dict[str, threading.Lock] = {}
+    _ACCOUNT_REAUTH_LAST: dict[str, tuple[str, float]] = {}
+    _LAST_BROWSER_REFRESH_AT: dict[str, float] = {}
+    _REJECTED_SESSION_TOKENS: dict[str, list[str]] = {}
 
     @classmethod
     def _session_token_cache_key(cls, channel_info) -> tuple[str, ...]:
@@ -115,6 +124,15 @@ class IModule(ABC):
         )
 
     @classmethod
+    def _is_rejected_session_token(cls, channel_id: str, token: str) -> bool:
+        clean_channel_id = str(channel_id or "").strip()
+        clean_token = str(token or "").strip()
+        if not clean_channel_id or not clean_token:
+            return False
+        with cls._SESSION_TOKEN_CACHE_LOCK:
+            return clean_token in cls._REJECTED_SESSION_TOKENS.get(clean_channel_id, ())
+
+    @classmethod
     def _cached_session_token(cls, key: tuple[str, ...]) -> str | None:
         with cls._SESSION_TOKEN_CACHE_LOCK:
             cached = cls._SESSION_TOKEN_CACHE.get(key)
@@ -124,7 +142,109 @@ class IModule(ABC):
             if time.monotonic() - created_at >= cls._SESSION_TOKEN_TTL_SECONDS:
                 cls._SESSION_TOKEN_CACHE.pop(key, None)
                 return None
+            channel_id = key[0] if key else ""
+            if channel_id and token in cls._REJECTED_SESSION_TOKENS.get(channel_id, ()):
+                cls._SESSION_TOKEN_CACHE.pop(key, None)
+                return None
             return token
+
+    @classmethod
+    def _persisted_session_token(cls, channel_info) -> tuple[str, float] | None:
+        channel_id = str(getattr(channel_info, "id", "") or "").strip()
+        token = str(getattr(channel_info, "session_token", "") or "").strip()
+        if not token:
+            return None
+        if cls._is_rejected_session_token(channel_id, token):
+            return None
+        try:
+            updated_at = int(getattr(channel_info, "session_token_updated_at", 0) or 0)
+        except (TypeError, ValueError):
+            return None
+        if updated_at <= 0:
+            return None
+        age = time.time() - updated_at
+        if age < -cls._SESSION_TOKEN_FUTURE_SKEW_SECONDS:
+            return None
+        if age >= cls._SESSION_TOKEN_TTL_SECONDS:
+            return None
+        return token, time.monotonic() - max(0.0, age)
+
+    @classmethod
+    def _has_cached_session_token(cls, channel_info) -> bool:
+        key = cls._session_token_cache_key(channel_info)
+        if cls._cached_session_token(key):
+            return True
+        return cls._persisted_session_token(channel_info) is not None
+
+    @classmethod
+    def _persist_session_token(
+        cls,
+        channel_id: str,
+        session_token: str,
+        *,
+        updated_at: int | None = None,
+    ) -> None:
+        clean_channel_id = str(channel_id or "").strip()
+        if not clean_channel_id:
+            return
+        try:
+            from src.channel_store import channel_store
+
+            if channel_store.is_initialized():
+                channel_store.set_session_token(
+                    clean_channel_id, session_token, updated_at=updated_at
+                )
+        except Exception as exc:
+            logger.debug(
+                "Could not persist Studio session token for {}: {}",
+                clean_channel_id,
+                exc,
+            )
+
+    @classmethod
+    def _store_session_token(
+        cls,
+        channel_info,
+        session_token: str,
+        *,
+        original_cache_key: tuple[str, ...] | None = None,
+        created_at: float | None = None,
+        updated_at: int | None = None,
+    ) -> str:
+        channel_id = str(getattr(channel_info, "id", "") or "").strip()
+        clean_token = str(session_token or "").strip()
+        if not clean_token:
+            return ""
+        monotonic_ts = time.monotonic() if created_at is None else created_at
+        refreshed_cache_key = cls._session_token_cache_key(channel_info)
+        with cls._SESSION_TOKEN_CACHE_LOCK:
+            if original_cache_key is not None:
+                cls._SESSION_TOKEN_CACHE[original_cache_key] = (
+                    clean_token,
+                    monotonic_ts,
+                )
+            cls._SESSION_TOKEN_CACHE[refreshed_cache_key] = (
+                clean_token,
+                monotonic_ts,
+            )
+            rejected = cls._REJECTED_SESSION_TOKENS.get(channel_id)
+            if rejected and clean_token in rejected:
+                rejected.remove(clean_token)
+                if not rejected:
+                    cls._REJECTED_SESSION_TOKENS.pop(channel_id, None)
+        if updated_at is None and hasattr(channel_info, "session_token_updated_at"):
+            persisted_ts = int(time.time())
+        else:
+            persisted_ts = updated_at
+        try:
+            if hasattr(channel_info, "session_token"):
+                channel_info.session_token = clean_token
+            if hasattr(channel_info, "session_token_updated_at") and persisted_ts is not None:
+                channel_info.session_token_updated_at = int(persisted_ts)
+        except (AttributeError, TypeError):
+            pass
+        cls._persist_session_token(channel_id, clean_token, updated_at=persisted_ts)
+        return clean_token
 
     @classmethod
     def _session_token_fetch_lock(
@@ -134,18 +254,216 @@ class IModule(ABC):
             return cls._SESSION_TOKEN_FETCH_LOCKS.setdefault(key, threading.Lock())
 
     @classmethod
-    def invalidate_session_token_cache(cls, channel_id: str) -> None:
+    def _account_reauth_lock(cls, account_fingerprint: str) -> threading.Lock:
+        with cls._SESSION_TOKEN_CACHE_LOCK:
+            return cls._ACCOUNT_REAUTH_LOCKS.setdefault(
+                account_fingerprint, threading.Lock()
+            )
+
+    @classmethod
+    def _can_run_browser_refresh(cls, channel_id: str) -> bool:
+        clean_channel_id = str(channel_id or "").strip()
+        with cls._SESSION_TOKEN_CACHE_LOCK:
+            last_at = cls._LAST_BROWSER_REFRESH_AT.get(clean_channel_id)
+            if last_at is None:
+                return True
+            return (time.monotonic() - last_at) >= cls._BROWSER_REFRESH_COOLDOWN_SECONDS
+
+    @classmethod
+    def _record_browser_refresh(cls, channel_id: str) -> None:
+        clean_channel_id = str(channel_id or "").strip()
+        if not clean_channel_id:
+            return
+        with cls._SESSION_TOKEN_CACHE_LOCK:
+            cls._LAST_BROWSER_REFRESH_AT[clean_channel_id] = time.monotonic()
+
+    @classmethod
+    def invalidate_session_token_cache(
+        cls,
+        channel_id: str,
+        *,
+        rejected_token: str = "",
+        clear_browser_cooldown: bool = True,
+        clear_persisted: bool = True,
+    ) -> None:
         """Remove cached session tokens for one channel before a real check."""
         clean_channel_id = str(channel_id or "").strip()
+        clean_rejected = str(rejected_token or "").strip()
         with cls._SESSION_TOKEN_CACHE_LOCK:
             for key in list(cls._SESSION_TOKEN_CACHE):
                 if key and key[0] == clean_channel_id:
                     cls._SESSION_TOKEN_CACHE.pop(key, None)
+            if clean_rejected:
+                rejected = cls._REJECTED_SESSION_TOKENS.setdefault(
+                    clean_channel_id, []
+                )
+                if clean_rejected not in rejected:
+                    rejected.append(clean_rejected)
+                if len(rejected) > cls._MAX_REJECTED_TOKENS_PER_CHANNEL:
+                    del rejected[: len(rejected) - cls._MAX_REJECTED_TOKENS_PER_CHANNEL]
+            elif clear_browser_cooldown:
+                cls._REJECTED_SESSION_TOKENS.pop(clean_channel_id, None)
+            if clear_browser_cooldown:
+                cls._LAST_BROWSER_REFRESH_AT.pop(clean_channel_id, None)
+        if clear_persisted and clean_channel_id:
+            try:
+                from src.channel_store import channel_store
+
+                if channel_store.is_initialized():
+                    channel_store.clear_session_token(clean_channel_id)
+            except Exception as exc:
+                logger.debug(
+                    "Could not clear persisted Studio session token for {}: {}",
+                    clean_channel_id,
+                    exc,
+                )
+
+    @staticmethod
+    def _response_indicates_expired_session_token(response) -> bool:
+        status_code = getattr(response, "status_code", None)
+        if status_code == 401:
+            return True
+        if status_code not in {400, 403}:
+            return False
+        try:
+            payload = response.json()
+        except (ValueError, AttributeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        error = payload.get("error")
+        if not isinstance(error, dict):
+            return False
+        message = str(error.get("message") or "").casefold()
+        if "channel not permitted" in message:
+            return False
+        status = str(error.get("status") or "").strip().upper()
+        if status == "UNAUTHENTICATED":
+            return True
+        return any(
+            marker in message
+            for marker in (
+                "session token",
+                "sessioninfo",
+                "unauthenticated",
+                "invalid authentication",
+                "reauth",
+            )
+        )
+
+    def _probe_session_token(self, channel_info, session_token: str) -> bool:
+        """Verify a session token with a cheap read instead of triggering reauth."""
+        clean_token = str(session_token or "").strip()
+        if not clean_token:
+            return False
+        try:
+            context = self._current_studio_context(channel_info, clean_token)
+            headers = {
+                "origin": "https://studio.youtube.com",
+                "user-agent": (
+                    context.get("client", {}).get("userAgent")
+                    or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"
+                ),
+                "cookie": channel_info.cookie_string(),
+                "content-type": "application/json",
+                "authorization": studio_authorization_header(channel_info.cookies),
+            }
+            payload = {
+                "filter": {
+                    "and": {
+                        "operands": [
+                            {"channelIdIs": {"value": channel_info.id}}
+                        ]
+                    }
+                },
+                "order": "VIDEO_ORDER_DISPLAY_TIME_DESC",
+                "pageSize": 1,
+                "mask": {"videoId": True},
+                "context": context,
+            }
+            response = post_with_stop(
+                url="https://studio.youtube.com/youtubei/v1/creator/list_creator_videos?alt=json",
+                headers=headers,
+                json=payload,
+            )
+        except TaskStopped:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Session token probe failed for channel={}: {}",
+                getattr(channel_info, "id", ""),
+                exc,
+            )
+            return False
+        if getattr(response, "status_code", None) != 200:
+            return False
+        try:
+            body = response.json()
+        except (ValueError, AttributeError):
+            return False
+        return isinstance(body, dict) and not body.get("error")
+
+    def _post_studio_with_token_retry(
+        self,
+        channel_info,
+        build_request,
+        *,
+        session=None,
+        params=None,
+        post_fn=None,
+    ):
+        """Send a Studio POST and refresh once if a cached token was rejected."""
+        sender = post_fn or post_with_stop
+        used_cached = self._has_cached_session_token(channel_info)
+        token = self._get_session_token(channel_info)
+        url, headers, payload = build_request(channel_info, token)
+        kwargs = {"headers": headers, "json": payload}
+        if session is not None:
+            kwargs["session"] = session
+        if params is not None:
+            kwargs["params"] = params
+        response = sender(url, **kwargs)
+        if not (used_cached and self._response_indicates_expired_session_token(response)):
+            return response
+
+        channel_id = str(getattr(channel_info, "id", "") or "").strip()
+        logger.info(
+            "Cached Studio session token rejected (HTTP {}); refreshing once for channel={}",
+            getattr(response, "status_code", None),
+            channel_id,
+        )
+        self.invalidate_session_token_cache(
+            channel_id,
+            rejected_token=token,
+            clear_browser_cooldown=False,
+        )
+        active_channel = channel_info
+        fresh_token = self._get_session_token(active_channel)
+        if not fresh_token or fresh_token == token:
+            return response
+        try:
+            from src.channel_store import channel_store
+
+            if channel_store.is_initialized():
+                reloaded = get_channels_info(channel_id)
+                if reloaded is not None:
+                    active_channel = reloaded
+        except Exception:
+            pass
+        url, headers, payload = build_request(active_channel, fresh_token)
+        retry_kwargs = {"headers": headers, "json": payload}
+        if session is not None:
+            retry_kwargs["session"] = session
+        if params is not None:
+            retry_kwargs["params"] = params
+        return sender(url, **retry_kwargs)
 
     def _list_videos(self, channel_id: str, video_type: VideoType, limit: int=50) -> list[Video]:
-        channel_info = get_channels_info(channel_id); cookie_string = "; ".join([f"{cookie['name']}={cookie['value']}" for cookie in channel_info.cookies]); session_token = self._get_session_token(channel_info)
+        channel_info = get_channels_info(channel_id)
 
-        payload = {"filter": {"and": {"operands": [{"channelIdIs": {"value": channel_info.id}},
+        def build_request(active_channel, session_token: str):
+            cookie_string = "; ".join([f"{cookie['name']}={cookie['value']}" for cookie in active_channel.cookies])
+            payload = {"filter": {"and": {"operands": [{"channelIdIs": {"value": active_channel.id}},
     {"and": {"operands": [{"or": {"operands": [{"and": {"operands": [{"privacyIs": {"value": video_type.value}},
     {"not": {"operand": {"isDraft": {}}}},
     {"not": {"operand": {"isScheduledToBePublic": {}}}}]}}]}},
@@ -166,7 +484,14 @@ class IModule(ABC):
     "thumbnailEditorState": {"all": True}, "videoResolutions": {"all": True}, "scheduledPublishingDetails": {"all": True},
 
     "visibility": {"all": True},
-    "privateShare": {"all": True}, "sponsorsOnly": {"all": True}, "unlistedExpired": True, "videoTrailers": {"all": True}, "remix": {"isSource": True}, "isPaygated": True}, "context": {"client": {"clientName": 62, "clientVersion": "1.20250910.04.01", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 2560, "screenHeightPoints": 578, "screenPixelDensity": 2, "screenDensityFloat": 1.5}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": "AQH2GtwBdPiAGJ2T8rGKWNAiZQVd_vf3vyyp2_FoLHT9dGCNih8CNaBwmazsAHXcXYwinRh-c35GmB1fvnAapWD1jXwQpZnFLpu81NzfUTeuNdFMKSTZfCxbEJYI", "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": channel_info.delegated_session_id, "delegationContext": {"externalChannelId": channel_info.id, "roleType": {"channelRoleType": channel_info.role}}, "serializedDelegationContext": ""}, "clickTracking": {"visualElement": {"veType": 31_402}}, "clientScreenNonce": "qplwEzmZ-f8Ac7kX"}}; headers = {"origin": "https://studio.youtube.com", "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "cookie": cookie_string, "content-type": "application/json", "authorization": studio_authorization_header(channel_info.cookies)}; url = "https://studio.youtube.com/youtubei/v1/creator/list_creator_videos?alt=json"; response = post_with_stop(url=url, headers=headers, json=payload)
+    "privateShare": {"all": True}, "sponsorsOnly": {"all": True}, "unlistedExpired": True, "videoTrailers": {"all": True}, "remix": {"isSource": True}, "isPaygated": True}, "context": {"client": {"clientName": 62, "clientVersion": "1.20250910.04.01", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 2560, "screenHeightPoints": 578, "screenPixelDensity": 2, "screenDensityFloat": 1.5}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": "AQH2GtwBdPiAGJ2T8rGKWNAiZQVd_vf3vyyp2_FoLHT9dGCNih8CNaBwmazsAHXcXYwinRh-c35GmB1fvnAapWD1jXwQpZnFLpu81NzfUTeuNdFMKSTZfCxbEJYI", "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": active_channel.delegated_session_id, "delegationContext": {"externalChannelId": active_channel.id, "roleType": {"channelRoleType": active_channel.role}}, "serializedDelegationContext": ""}, "clickTracking": {"visualElement": {"veType": 31_402}}, "clientScreenNonce": "qplwEzmZ-f8Ac7kX"}}
+            headers = {"origin": "https://studio.youtube.com", "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "cookie": cookie_string, "content-type": "application/json", "authorization": studio_authorization_header(active_channel.cookies)}
+            url = "https://studio.youtube.com/youtubei/v1/creator/list_creator_videos?alt=json"
+            return url, headers, payload
+
+        response = self._post_studio_with_token_retry(
+            channel_info, build_request, post_fn=post_with_stop
+        )
 
         res = response.json(); videos = []
         for item in res.get("videos", []):
@@ -175,8 +500,14 @@ class IModule(ABC):
         return videos
 
         cookie = None
-    def _build_get_creator_videos_request(self, video_ids: list[str], channel_id: str, *, critical_read: bool=False, fail_on_error: bool=True):
-        channel_info = get_channels_info(channel_id); cookie_string = "; ".join([f"{cookie['name']}={cookie['value']}" for cookie in channel_info.cookies]); session_token = self._get_session_token(channel_info); url = "https://studio.youtube.com/youtubei/v1/creator/get_creator_videos?alt=json"; headers = {"origin": "https://studio.youtube.com", "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "cookie": cookie_string, "content-type": "application/json", "authorization": studio_authorization_header(channel_info.cookies)}
+    def _build_get_creator_videos_request(self, video_ids: list[str], channel_id: str, *, critical_read: bool=False, fail_on_error: bool=True, channel_info=None, session_token: str | None=None):
+        if channel_info is None:
+            channel_info = get_channels_info(channel_id)
+        cookie_string = "; ".join([f"{cookie['name']}={cookie['value']}" for cookie in channel_info.cookies])
+        if session_token is None:
+            session_token = self._get_session_token(channel_info)
+        url = "https://studio.youtube.com/youtubei/v1/creator/get_creator_videos?alt=json"
+        headers = {"origin": "https://studio.youtube.com", "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "cookie": cookie_string, "content-type": "application/json", "authorization": studio_authorization_header(channel_info.cookies)}
 
         payload = {"context": {"client": {"clientName": 62, "clientVersion": "1.20250905.02.00", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 2560, "screenHeightPoints": 544, "screenPixelDensity": 2, "screenDensityFloat": 1.5}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": "AWSNWa2q-ubSn35ywNe6Myhvveym5w_4-S_D3p_lk689PZciFEJrTquCWvtc1PgiFObkpeU638J5M3CTcvCmegVUfkseMdAJaVgmOWE_S5SHQpzuXaZu1I7szwPPUQ==", "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": channel_info.delegated_session_id, "delegationContext": {"externalChannelId": channel_info.id, "roleType": {"channelRoleType": channel_info.role}}, "serializedDelegationContext": ""}, "clickTracking": {"visualElement": {"veType": 74_615}}, "clientScreenNonce": "rQg33g-jDrOyosOi"}, "failOnError": bool(fail_on_error), "videoIds": list(video_ids), "mask": {"channelId": True, "downloadUrl": True, "origin": True, "premiere": {"all": True},
 
@@ -208,11 +539,34 @@ class IModule(ABC):
             headers["user-agent"] = payload["context"]["client"].get("userAgent") or headers["user-agent"]
         return url, headers, payload
 
+    def _send_get_creator_videos(
+        self,
+        video_ids: list[str],
+        channel_id: str,
+        *,
+        critical_read: bool = False,
+        fail_on_error: bool = True,
+    ):
+        channel_info = get_channels_info(channel_id)
+
+        def build_request(active_channel, session_token: str):
+            return self._build_get_creator_videos_request(
+                video_ids,
+                channel_id,
+                critical_read=critical_read,
+                fail_on_error=fail_on_error,
+                channel_info=active_channel,
+                session_token=session_token,
+            )
+
+        return self._post_studio_with_token_retry(
+            channel_info, build_request, post_fn=post_with_stop
+        )
+
     def _get_video_info(self, video_id: str, channel_id: str, *, critical_read=False) -> Video:
-        url, headers, payload = self._build_get_creator_videos_request(
+        response = self._send_get_creator_videos(
             [video_id], channel_id, critical_read=critical_read, fail_on_error=True
         )
-        response = post_with_stop(url=url, headers=headers, json=payload)
         res = _response_json_or_error(response, "video status check")
         videos = res.get("videos")
         if not isinstance(videos, list) or not videos or not isinstance(videos[0], dict):
@@ -236,10 +590,9 @@ class IModule(ABC):
         videos: dict[str, Video] = {}
         for index in range(0, len(unique_ids), 50):
             chunk = unique_ids[index:index + 50]
-            url, headers, payload = self._build_get_creator_videos_request(
+            response = self._send_get_creator_videos(
                 chunk, channel_id, critical_read=critical_read, fail_on_error=len(chunk) == 1
             )
-            response = post_with_stop(url=url, headers=headers, json=payload)
             res = _response_json_or_error(response, "video status check")
             for item in res.get("videos") or []:
                 if isinstance(item, dict):
@@ -294,6 +647,13 @@ class IModule(ABC):
         if cached_token:
             return cached_token
 
+        persisted = self._persisted_session_token(channel_info)
+        if persisted is not None:
+            token, created_at = persisted
+            with self._SESSION_TOKEN_CACHE_LOCK:
+                self._SESSION_TOKEN_CACHE[original_cache_key] = (token, created_at)
+            return token
+
         fetch_lock = self._session_token_fetch_lock(original_cache_key)
         with fetch_lock:
             # Several upload workers often request a token at the same time.
@@ -302,11 +662,58 @@ class IModule(ABC):
             cached_token = self._cached_session_token(original_cache_key)
             if cached_token:
                 return cached_token
+            persisted = self._persisted_session_token(channel_info)
+            if persisted is not None:
+                token, created_at = persisted
+                with self._SESSION_TOKEN_CACHE_LOCK:
+                    self._SESSION_TOKEN_CACHE[original_cache_key] = (token, created_at)
+                return token
             return self._fetch_session_token_uncached(
                 channel_info, original_cache_key=original_cache_key
             )
 
     def _fetch_session_token_uncached(
+        self,
+        channel_info,
+        *,
+        original_cache_key: tuple[str, ...],
+    ) -> str:
+        channel_id = channel_info.id
+        try:
+            account_fp = sapisid_cookie_fingerprint(
+                getattr(channel_info, "cookies", None)
+            )
+        except MissingSapisidCookieError:
+            account_fp = ""
+
+        if account_fp:
+            account_lock = self._account_reauth_lock(account_fp)
+            with account_lock:
+                with self._SESSION_TOKEN_CACHE_LOCK:
+                    last_entry = self._ACCOUNT_REAUTH_LAST.get(account_fp)
+                if last_entry is not None:
+                    last_channel_id, last_at = last_entry
+                    if last_channel_id != channel_id:
+                        remaining = self._ACCOUNT_REAUTH_MIN_INTERVAL_SECONDS - (
+                            time.monotonic() - last_at
+                        )
+                        if remaining > 0:
+                            wait_interruptibly(remaining)
+                try:
+                    return self._mint_session_token(
+                        channel_info, original_cache_key=original_cache_key
+                    )
+                finally:
+                    with self._SESSION_TOKEN_CACHE_LOCK:
+                        self._ACCOUNT_REAUTH_LAST[account_fp] = (
+                            channel_id,
+                            time.monotonic(),
+                        )
+        return self._mint_session_token(
+            channel_info, original_cache_key=original_cache_key
+        )
+
+    def _mint_session_token(
         self,
         channel_info,
         *,
@@ -393,13 +800,32 @@ class IModule(ABC):
                 # Do not hide permission errors, rate limits or server failures.
                 if attempt or exc.status_code not in {None, 400}:
                     raise
+                if not self._can_run_browser_refresh(channel_id):
+                    logger.warning(
+                        "Skipping headless Chrome refresh for channel={} (cooldown {}s active)",
+                        channel_id,
+                        int(self._BROWSER_REFRESH_COOLDOWN_SECONDS),
+                    )
+                    raise
                 logger.warning("Refreshing Studio authentication after a rejected token request: channel={} HTTP={}", channel_id, exc.status_code)
+                self._record_browser_refresh(channel_id)
                 from src.channel_refresh import refresh_challenge_and_botguard
                 refresh_challenge_and_botguard(channel_id)
                 refreshed = get_channels_info(channel_id)
                 if refreshed is None:
                     raise YouTubeRequestError("Channel was removed while refreshing Studio authentication") from exc
                 channel_info = refreshed
+                refreshed_token = str(getattr(channel_info, "session_token", "") or "").strip()
+                if (
+                    refreshed_token
+                    and not self._is_rejected_session_token(channel_id, refreshed_token)
+                    and self._probe_session_token(channel_info, refreshed_token)
+                ):
+                    return self._store_session_token(
+                        channel_info,
+                        refreshed_token,
+                        original_cache_key=original_cache_key,
+                    )
                 role = channel_info.role
                 challenge = channel_info.challenge
                 bot_guard_response = channel_info.botguardResponse
@@ -430,28 +856,38 @@ class IModule(ABC):
                 status_code=response.status_code,
                 response_excerpt=_safe_response_excerpt(response),
             )
-        created_at = time.monotonic()
-        refreshed_cache_key = self._session_token_cache_key(channel_info)
-        with self._SESSION_TOKEN_CACHE_LOCK:
-            self._SESSION_TOKEN_CACHE[original_cache_key] = (
-                session_token,
-                created_at,
-            )
-            self._SESSION_TOKEN_CACHE[refreshed_cache_key] = (
-                session_token,
-                created_at,
-            )
-        return session_token
+        return self._store_session_token(
+            channel_info,
+            session_token,
+            original_cache_key=original_cache_key,
+        )
 
 
 def validate_channel_session_token(channel_id: str) -> bool:
-    """Force YouTube to issue a new session token for a stored channel."""
+    """Validate a channel session token, preferring a fresh browser token probe."""
     clean_channel_id = str(channel_id or "").strip()
     channel_info = get_channels_info(clean_channel_id)
     if channel_info is None:
         raise ValueError(f"Channel '{clean_channel_id}' not found in database")
-    IModule.invalidate_session_token_cache(clean_channel_id)
-    token = IModule()._get_session_token(channel_info)
+    module = IModule()
+    persisted = module._persisted_session_token(channel_info)
+    if persisted is not None:
+        candidate_token, created_at = persisted
+        IModule.invalidate_session_token_cache(clean_channel_id, clear_persisted=False)
+        if module._probe_session_token(channel_info, candidate_token):
+            module._store_session_token(
+                channel_info,
+                candidate_token,
+                created_at=created_at,
+                updated_at=int(getattr(channel_info, "session_token_updated_at", 0) or time.time()),
+            )
+            return True
+        IModule.invalidate_session_token_cache(
+            clean_channel_id, rejected_token=candidate_token
+        )
+    else:
+        IModule.invalidate_session_token_cache(clean_channel_id)
+    token = module._get_session_token(channel_info)
     if not token:
         raise YouTubeRequestError(
             "YouTube session token validation returned an empty token"

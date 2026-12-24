@@ -16,7 +16,7 @@ from web.components import add_audio_flow, delete_back_flow
 
 class FlowMusicMatchingTests(unittest.IsolatedAsyncioTestCase):
     @asynccontextmanager
-    async def flow_page(self, module, *, matching=None, duplicate=False, checkpoint=False, transition=None):
+    async def flow_page(self, module, *, matching=None, duplicate=False, checkpoint=False, transition=None, logo_enabled=None):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             videos, music, output = (root / name for name in ("videos", "music", "output"))
@@ -36,6 +36,8 @@ class FlowMusicMatchingTests(unittest.IsolatedAsyncioTestCase):
                 saved["match_music_by_name"] = matching
             if transition is not None:
                 saved["loop_transition"] = transition
+            if logo_enabled is not None:
+                saved["channel_logo_enabled"] = logo_enabled
             if checkpoint:
                 saved["statuses"]["clip.mp4"] = {
                     "source_path": str(videos / "clip.mp4"),
@@ -84,10 +86,14 @@ class FlowMusicMatchingTests(unittest.IsolatedAsyncioTestCase):
                     transition_switch = next(element for element in client.elements.values()
                                              if isinstance(element, ui.switch) and not element.is_deleted
                                              and element.text == "Cross Dissolve giữa các lần lặp video")
+                    logo_switch = next(element for element in client.elements.values()
+                                       if isinstance(element, ui.switch) and not element.is_deleted
+                                       and element.text == "Chèn logo / tên kênh lên video")
                     yield SimpleNamespace(
                         process=process, scope=scope, switch=switch, state=state,
                         notify=notify, validate=validate, root=root,
                         transition_switch=transition_switch,
+                        logo_switch=logo_switch,
                     )
             finally:
                 client.delete()
@@ -291,6 +297,58 @@ class FlowMusicMatchingTests(unittest.IsolatedAsyncioTestCase):
                         else:
                             await merge(item, str(h.root / "output"), [track], 0, config)
                     self.assertTrue(mux.call_args.kwargs["loop_transition"])
+
+    async def test_channel_logo_switch_defaults_on_persists_and_blocks_during_run(self):
+        for module in (add_audio_flow, delete_back_flow):
+            with self.subTest(flow=module.__name__):
+                async with self.flow_page(module) as h:
+                    self.assertTrue(h.logo_switch.value)
+                    h.logo_switch.set_value(False)
+                    self.assertFalse(h.scope["options_state"]["channel_logo_enabled"])
+                    self.assertFalse(h.state.save_state.call_args.args[1]["channel_logo_enabled"])
+                    module._FLOW_RUN_GUARD.acquire()
+                    try:
+                        h.logo_switch.set_value(True)
+                        self.assertFalse(h.logo_switch.value)
+                        self.assertFalse(h.scope["options_state"]["channel_logo_enabled"])
+                    finally:
+                        module._FLOW_RUN_GUARD.release()
+                async with self.flow_page(module, logo_enabled=False) as h:
+                    self.assertFalse(h.logo_switch.value)
+                    self.assertFalse(h.scope["options_state"]["channel_logo_enabled"])
+
+    async def test_channel_logo_switch_controls_overlay_and_watermark_passed_to_renderer(self):
+        for module in (add_audio_flow, delete_back_flow):
+            for logo_enabled in (False, True):
+                with self.subTest(flow=module.__name__, logo_enabled=logo_enabled):
+                    async with self.flow_page(module, logo_enabled=logo_enabled) as h:
+                        item = h.scope["videos_state"]["items"][0]
+                        sequence = h.scope.get("STEP_SEQUENCE")
+                        if sequence is None:
+                            worker = inspect.getclosurevars(h.scope["run_parallel_queue"]).nonlocals["run_video_item"]
+                            sequence = inspect.getclosurevars(worker).nonlocals["STEP_SEQUENCE"]
+                        merge = next(step for key, _label, step in sequence if key == "merge")
+                        track = h.root / "music" / "CLIP.m4a"
+                        config = {
+                            "music_plan": {0: track},
+                            "overlay_png": "logo.png",
+                            "loop_transition": False,
+                            "channel_logo_enabled": logo_enabled,
+                            "channel_name": "Channel",
+                            "watermark_channel_name": "Channel",
+                        }
+                        with patch.object(module, "mux_audio_into_video") as mux:
+                            if module is add_audio_flow:
+                                with patch.object(module, "build_intermittent_audio", return_value=60):
+                                    await merge(item, str(h.root / "output"), [track], 0, config)
+                            else:
+                                await merge(item, str(h.root / "output"), [track], 0, config)
+                        if logo_enabled:
+                            self.assertEqual(mux.call_args.kwargs["overlay_png"], "logo.png")
+                            self.assertEqual(mux.call_args.kwargs["channel_name"], "Channel")
+                        else:
+                            self.assertIsNone(mux.call_args.kwargs["overlay_png"])
+                            self.assertNotIn("channel_name", mux.call_args.kwargs)
 
 
 if __name__ == "__main__":

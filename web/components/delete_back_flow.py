@@ -397,7 +397,7 @@ def create_delete_back_flow_page():
 
     ui_lifecycle = {"available": page_client is not None}
     paths_state = {"video_folder": "", "music_folder": "", "output_folder": ""}
-    options_state = {"loop_transition": True, "match_music_by_name": True}
+    options_state = {"loop_transition": True, "match_music_by_name": True, "channel_logo_enabled": True}
     selected_channel = {"id": None}
     videos_state = {"items": []}
     saved_status_map = {}
@@ -411,6 +411,7 @@ def create_delete_back_flow_page():
         "refresh_overlay": None,
         "match_switch": None,
         "transition_switch": None,
+        "logo_switch": None,
         "process_btn": None,
         "stop_btn": None,
         "clear_btn": None,
@@ -524,6 +525,7 @@ def create_delete_back_flow_page():
                         "output_folder": paths_state["output_folder"],
                         "match_music_by_name": options_state["match_music_by_name"],
                         "loop_transition": options_state["loop_transition"],
+                        "channel_logo_enabled": options_state["channel_logo_enabled"],
                         "selected_channel": selected_channel["id"],
                         "statuses": statuses,
                     },
@@ -545,6 +547,7 @@ def create_delete_back_flow_page():
             paths_state["output_folder"] = state.get("output_folder", "")
             options_state["match_music_by_name"] = bool(state.get("match_music_by_name", True))
             options_state["loop_transition"] = bool(state.get("loop_transition", True))
+            options_state["channel_logo_enabled"] = bool(state.get("channel_logo_enabled", True))
             selected_channel["id"] = state.get("selected_channel")
             _replace_status_snapshot(saved_status_map, state.get("statuses", {}))
 
@@ -560,6 +563,8 @@ def create_delete_back_flow_page():
                         ui_refs["match_switch"].value = options_state["match_music_by_name"]
                     if ui_refs["transition_switch"]:
                         ui_refs["transition_switch"].value = options_state["loop_transition"]
+                    if ui_refs.get("logo_switch"):
+                        ui_refs["logo_switch"].value = options_state["channel_logo_enabled"]
                     if selected_channel["id"] and ui_refs["refresh_channel_display"]:
                         ui_refs["refresh_channel_display"]()
                     if ui_refs.get("refresh_overlay"):
@@ -843,10 +848,12 @@ def create_delete_back_flow_page():
 
         music = run_config["music_plan"][index]
 
+        logo_enabled = bool(run_config.get("channel_logo_enabled", True))
         await _render_delete_back_output(
-            item, output_folder, music, index + 1, run_config["overlay_png"],
+            item, output_folder, music, index + 1,
+            run_config["overlay_png"] if logo_enabled else "",
             loop_transition=run_config["loop_transition"],
-            **({"channel_name": run_config["watermark_channel_name"]} if run_config.get("watermark_channel_name") else {}),
+            **({"channel_name": run_config["watermark_channel_name"]} if logo_enabled and run_config.get("watermark_channel_name") else {}),
         )
 
     async def step_upload(item, output_folder, musics, index, run_config):
@@ -1217,14 +1224,16 @@ def create_delete_back_flow_page():
             safe_notify(str(exc), type="warning")
             return
 
+        logo_enabled = bool(options_state["channel_logo_enabled"])
         run_config = {
             "channel_id": selected_channel["id"],
             "channel_name": channel_snapshot.name or selected_channel["id"],
-            "watermark_channel_name": (channel_snapshot.name or "").strip(),
+            "watermark_channel_name": (channel_snapshot.name or "").strip() if logo_enabled else "",
             "match_music_by_name": bool(options_state["match_music_by_name"]),
             "loop_transition": bool(options_state["loop_transition"]),
+            "channel_logo_enabled": logo_enabled,
             "music_plan": music_plan,
-            "overlay_png": channel_snapshot.overlay_png or "",
+            "overlay_png": (channel_snapshot.overlay_png or "") if logo_enabled else "",
         }
 
         if not _FLOW_RUN_GUARD.acquire(blocking=False):
@@ -1361,6 +1370,7 @@ def create_delete_back_flow_page():
             paths_state["output_folder"] = ""
             options_state["match_music_by_name"] = True
             options_state["loop_transition"] = True
+            options_state["channel_logo_enabled"] = True
             selected_channel["id"] = None
             videos_state["items"] = []
             saved_status_map.clear()
@@ -1370,6 +1380,8 @@ def create_delete_back_flow_page():
                 ui_refs["match_switch"].value = True
             if ui_refs["transition_switch"]:
                 ui_refs["transition_switch"].value = True
+            if ui_refs.get("logo_switch"):
+                ui_refs["logo_switch"].value = True
             if ui_refs["refresh_channel_display"]:
                 ui_refs["refresh_channel_display"]()
             if ui_refs.get("refresh_overlay"):
@@ -1504,6 +1516,27 @@ def create_delete_back_flow_page():
                 channel_store.set_overlay_png(cid, "")
                 refresh_overlay_display()
 
+        def on_logo_change(e):
+            if configuration_change_blocked():
+                safe_element_call(
+                    ui_refs.get("logo_switch"),
+                    "set_value",
+                    options_state["channel_logo_enabled"],
+                )
+                return
+            options_state["channel_logo_enabled"] = bool(e.value)
+            save_state()
+            refresh_overlay_display()
+
+        ui_refs["logo_switch"] = ui.switch(
+            "Chèn logo / tên kênh lên video",
+            value=options_state["channel_logo_enabled"],
+            on_change=on_logo_change,
+        ).tooltip(
+            "Bật: chèn ảnh PNG của kênh (hoặc chữ tên kênh lượn sóng đổi góc mỗi 10 phút nếu chưa gán PNG). "
+            "Tắt: xuất video không chèn logo hay tên kênh."
+        )
+
         overlay_row = ui.row().classes("items-center gap-2 mt-1 w-full flex-nowrap")
 
         def refresh_overlay_display():
@@ -1514,6 +1547,15 @@ def create_delete_back_flow_page():
                     ui.label(
                         "Chọn kênh để gán ảnh tên kênh (overlay phủ toàn khung)"
                     ).classes("text-label-m text-faint italic")
+                    return
+                if not options_state["channel_logo_enabled"]:
+                    ui.icon("visibility_off").classes("text-muted shrink-0")
+                    ui.label("Ảnh tên kênh:").classes("text-label-m text-subtitle shrink-0")
+                    ui.label("Đã tắt chèn logo / tên kênh").classes(
+                        "text-label-m font-medium text-muted truncate max-w-[240px]"
+                    ).tooltip(
+                        "Đang tắt chèn logo PNG và chữ tên kênh lượn sóng khi xuất video."
+                    )
                     return
 
                 ch = get_channels_info(cid)

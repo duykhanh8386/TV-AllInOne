@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ from src.audio_recovery import (
     DEFAULT_RECOVERY_RETRY_COOLDOWN_SECONDS,
     DEFAULT_STALE_PROCESSING_SECONDS,
     MONITOR_IDLE_POLL_SECONDS,
+    MONITOR_SCHEDULE_POLL_SECONDS,
     PROCESSING_WARNING_REASON,
     RECOVERY_SCAN_MODE_ALL,
     RECOVERY_SCAN_MODE_SELECTED,
@@ -22,6 +24,7 @@ from src.audio_recovery import (
     _monitor_loop,
     _record_processing_observations,
     acknowledge_channel_refresh,
+    active_schedule_slot,
     build_audio_recovery_plan,
     clear_audio_recovery_registry,
     get_audio_recovery_runtime_status,
@@ -29,7 +32,9 @@ from src.audio_recovery import (
     get_channel_refresh_alerts,
     get_audio_mutation_guard,
     import_add_audio_flow_recovery_state,
+    is_scheduled_slot_due,
     mark_channel_refresh_required,
+    next_scheduled_run_timestamp,
     register_audio_recovery,
     register_caption_monitor,
     run_audio_recovery_cycle,
@@ -1331,118 +1336,262 @@ class AudioRecoveryCycleTests(unittest.IsolatedAsyncioTestCase):
             {"public-video"},
         )
 
-    async def test_monitor_runs_immediately_after_restart_despite_recent_cycle(self):
-        stop_event = asyncio.Event()
-        state = {
-            "enabled": True,
-            "interval_seconds": 15 * 60,
-            "last_cycle_at": 10**12,
-            "last_cycle_result": {},
-        }
-
-        async def run_once(**_kwargs):
-            stop_event.set()
-            return {"repaired": 0, "failed": 0}
-
-        cycle = AsyncMock(side_effect=run_once)
-        with (
-            patch("src.audio_recovery.get_audio_recovery_state", return_value=state),
-            patch("src.audio_recovery.run_audio_recovery_cycle", cycle),
-        ):
-            await asyncio.wait_for(_monitor_loop(stop_event), timeout=0.2)
-
-        cycle.assert_awaited_once_with(stop_event=stop_event)
-
-    async def test_monitor_repeats_as_soon_as_previous_scan_finishes_without_overlap(self):
-        for deferred_busy in (0, 1):
-            with self.subTest(deferred_busy=deferred_busy):
-                stop_event = asyncio.Event()
-                first_started = asyncio.Event()
-                finish_first = asyncio.Event()
-                calls = 0
-
-                async def scan(**_kwargs):
-                    nonlocal calls
-                    calls += 1
-                    if calls == 1:
-                        first_started.set()
-                        await finish_first.wait()
-                    else:
-                        stop_event.set()
-                    return {"scanned_channels": 1, "deferred_busy": deferred_busy}
-
-                cycle = AsyncMock(side_effect=scan)
-                with (
-                    patch("src.audio_recovery.run_audio_recovery_cycle", cycle),
-                    patch("src.audio_recovery.get_audio_recovery_state", return_value={
-                        "interval_seconds": 15 * 60,
-                    }),
-                ):
-                    task = asyncio.create_task(_monitor_loop(stop_event))
-                    try:
-                        await asyncio.wait_for(first_started.wait(), timeout=0.5)
-                        await asyncio.sleep(0)
-                        self.assertEqual(cycle.await_count, 1)
-                        finish_first.set()
-                        await asyncio.wait_for(task, timeout=0.5)
-                    finally:
-                        if not task.done():
-                            task.cancel()
-                            with self.assertRaises(asyncio.CancelledError):
-                                await task
-                self.assertEqual(cycle.await_count, 2)
-
-    async def test_monitor_waits_briefly_when_no_scan_can_run_or_response_is_unreadable(self):
-        results = [
-            {"skipped": "disabled"}, {"skipped": "empty"},
-            {"skipped": "no_selected_channels"},
-            {"scanned_channels": 0, "deferred_busy": 1},
-            {"scanned_channels": 0, "reauth_required": ["channel"]},
-            {"scanned_channels": 1, "unreadable": ["video"]},
+    async def test_schedule_helpers_match_daily_0700_and_2300_windows(self):
+        cases = [
+            (datetime(2026, 12, 24, 6, 59), None),
+            (datetime(2026, 12, 24, 7, 0), "2026-12-24T07:00"),
+            (datetime(2026, 12, 24, 7, 14), "2026-12-24T07:00"),
+            (datetime(2026, 12, 24, 7, 15), None),
+            (datetime(2026, 12, 24, 12, 0), None),
+            (datetime(2026, 12, 24, 22, 59), None),
+            (datetime(2026, 12, 24, 23, 0), "2026-12-24T23:00"),
+            (datetime(2026, 12, 24, 23, 14), "2026-12-24T23:00"),
+            (datetime(2026, 12, 24, 23, 15), None),
         ]
-        for result in results:
-            with self.subTest(result=result):
-                stop_event = asyncio.Event()
+        for dt, expected in cases:
+            with self.subTest(dt=dt):
+                self.assertEqual(active_schedule_slot(dt.timestamp()), expected)
 
-                async def stop_when_idle(awaitable, *, timeout):
-                    stop_event.set()
-                    return await awaitable
+        self.assertEqual(
+            datetime.fromtimestamp(
+                next_scheduled_run_timestamp(datetime(2026, 12, 24, 9, 30).timestamp())
+            ),
+            datetime(2026, 12, 24, 23, 0),
+        )
+        self.assertEqual(
+            datetime.fromtimestamp(
+                next_scheduled_run_timestamp(
+                    datetime(2026, 12, 24, 23, 5).timestamp(),
+                    last_scheduled_slot="2026-12-24T23:00",
+                )
+            ),
+            datetime(2026, 12, 25, 7, 0),
+        )
+        self.assertIsNone(
+            is_scheduled_slot_due(
+                {"enabled": False, "last_scheduled_slot": ""},
+                datetime(2026, 12, 24, 7, 0).timestamp(),
+            )
+        )
+        self.assertIsNone(
+            is_scheduled_slot_due(
+                {"enabled": True, "last_scheduled_slot": "2026-12-24T07:00"},
+                datetime(2026, 12, 24, 7, 5).timestamp(),
+            )
+        )
+        self.assertEqual(
+            is_scheduled_slot_due(
+                {"enabled": True, "last_scheduled_slot": "2026-12-23T23:00"},
+                datetime(2026, 12, 24, 7, 5).timestamp(),
+            ),
+            "2026-12-24T07:00",
+        )
 
-                with (
-                    patch("src.audio_recovery.run_audio_recovery_cycle", new=AsyncMock(return_value=result)) as cycle,
-                    patch("src.audio_recovery.asyncio.wait_for", new=AsyncMock(side_effect=stop_when_idle)) as wait,
-                ):
-                    await _monitor_loop(stop_event)
-                cycle.assert_awaited_once_with(stop_event=stop_event)
-                self.assertEqual(wait.await_args.kwargs["timeout"], MONITOR_IDLE_POLL_SECONDS)
-
-    async def test_monitor_waits_after_unexpected_error_and_stops_during_idle_wait(self):
+    async def test_monitor_does_not_run_outside_0700_and_2300_windows(self):
         stop_event = asyncio.Event()
-        wait_for = asyncio.wait_for
-        with patch("src.audio_recovery.run_audio_recovery_cycle", new=AsyncMock(side_effect=RuntimeError("offline"))) as cycle:
-            task = asyncio.create_task(_monitor_loop(stop_event))
-            try:
-                await asyncio.sleep(0)
-                self.assertEqual(cycle.await_count, 1)
-                stop_event.set()
-                await wait_for(task, timeout=0.5)
-            finally:
-                if not task.done():
-                    task.cancel()
-                    with self.assertRaises(asyncio.CancelledError):
-                        await task
-        cycle.assert_awaited_once_with(stop_event=stop_event)
+        now_ts = datetime(2026, 12, 24, 9, 30).timestamp()
+        state = {"enabled": True, "last_scheduled_slot": ""}
+
+        async def stop_when_waiting(awaitable, *, timeout):
+            self.assertEqual(timeout, MONITOR_SCHEDULE_POLL_SECONDS)
+            stop_event.set()
+            return await awaitable
+
+        with (
+            patch("src.audio_recovery.time.time", return_value=now_ts),
+            patch("src.audio_recovery.get_audio_recovery_state", return_value=state),
+            patch("src.audio_recovery.run_audio_recovery_cycle", new=AsyncMock()) as cycle,
+            patch("src.audio_recovery.asyncio.wait_for", new=AsyncMock(side_effect=stop_when_waiting)) as wait,
+        ):
+            await _monitor_loop(stop_event)
+
+        cycle.assert_not_awaited()
+        wait.assert_awaited_once()
+
+    async def test_monitor_runs_once_per_due_slot_and_skips_same_slot_after_finish(self):
+        stop_event = asyncio.Event()
+        now_ts = datetime(2026, 12, 24, 7, 5).timestamp()
+        state = {"enabled": True, "last_scheduled_slot": "2026-12-23T23:00"}
+
+        def fake_record(slot, _ts):
+            state["last_scheduled_slot"] = slot
+
+        async def stop_when_waiting(awaitable, *, timeout):
+            self.assertGreater(timeout, 0)
+            stop_event.set()
+            return await awaitable
+
+        cycle = AsyncMock(return_value={"scanned_channels": 1, "repaired": 1})
+        with (
+            patch("src.audio_recovery.time.time", return_value=now_ts),
+            patch("src.audio_recovery.get_audio_recovery_state", return_value=state),
+            patch("src.audio_recovery._record_scheduled_slot_started", side_effect=fake_record) as record,
+            patch("src.audio_recovery.run_audio_recovery_cycle", cycle),
+            patch("src.audio_recovery.asyncio.wait_for", new=AsyncMock(side_effect=stop_when_waiting)) as wait,
+        ):
+            await _monitor_loop(stop_event)
+
+        record.assert_called_once_with("2026-12-24T07:00", now_ts)
+        cycle.assert_awaited_once_with(stop_event=stop_event, schedule_slot="2026-12-24T07:00")
+        wait.assert_awaited_once()
+
+    async def test_monitor_records_slot_on_unexpected_error_to_prevent_retry_storm(self):
+        stop_event = asyncio.Event()
+        now_ts = datetime(2026, 12, 24, 23, 2).timestamp()
+        state = {"enabled": True, "last_scheduled_slot": "2026-12-24T07:00"}
+
+        def fake_record(slot, _ts):
+            state["last_scheduled_slot"] = slot
+
+        async def stop_when_waiting(awaitable, *, timeout):
+            stop_event.set()
+            return await awaitable
+
+        with (
+            patch("src.audio_recovery.time.time", return_value=now_ts),
+            patch("src.audio_recovery.get_audio_recovery_state", return_value=state),
+            patch("src.audio_recovery._record_scheduled_slot_started", side_effect=fake_record) as record,
+            patch("src.audio_recovery.run_audio_recovery_cycle", new=AsyncMock(side_effect=RuntimeError("offline"))) as cycle,
+            patch("src.audio_recovery.asyncio.wait_for", new=AsyncMock(side_effect=stop_when_waiting)),
+        ):
+            await _monitor_loop(stop_event)
+
+        record.assert_called_once_with("2026-12-24T23:00", now_ts)
+        cycle.assert_awaited_once_with(stop_event=stop_event, schedule_slot="2026-12-24T23:00")
 
     async def test_monitor_propagates_cancellation_without_starting_another_scan(self):
         stop_event = asyncio.Event()
+        now_ts = datetime(2026, 12, 24, 7, 0).timestamp()
+        state = {"enabled": True, "last_scheduled_slot": ""}
         with (
+            patch("src.audio_recovery.time.time", return_value=now_ts),
+            patch("src.audio_recovery.get_audio_recovery_state", return_value=state),
+            patch("src.audio_recovery._record_scheduled_slot_started"),
             patch("src.audio_recovery.run_audio_recovery_cycle", new=AsyncMock(side_effect=asyncio.CancelledError)) as cycle,
             patch("src.audio_recovery.asyncio.wait_for", new=AsyncMock()) as wait,
         ):
             with self.assertRaises(asyncio.CancelledError):
                 await _monitor_loop(stop_event)
-        cycle.assert_awaited_once_with(stop_event=stop_event)
+        cycle.assert_awaited_once_with(stop_event=stop_event, schedule_slot="2026-12-24T07:00")
         wait.assert_not_awaited()
+
+    async def test_scheduled_slot_runs_once_manual_style_and_never_retries_same_slot(self):
+        from src.state_manager import StateManager
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "song.mp3"
+            source.write_bytes(b"audio")
+            with patch("src.state_manager.get_data_dir", return_value=Path(folder)):
+                manager = StateManager()
+            try:
+                saved_state = {
+                    "enabled": True,
+                    "audio_content_types": ["dubbed", "descriptive"],
+                    "entries": {
+                        "ch1": {
+                            "vid1": {
+                                "audio_path": str(source),
+                                "languages": ["en", "vi"],
+                                "dubbed_completed_languages": ["en", "vi"],
+                                "dubbed_next_check_at": 9999999999,
+                                "description_completed_languages": ["en", "vi"],
+                                "description_next_check_at": 9999999999,
+                            }
+                        }
+                    },
+                }
+                payload = {
+                    "videoTranslations": [{"videoId": "vid1", "translations": []}],
+                    "audioTracks": [
+                        {
+                            "videoId": "vid1", "audioTrackId": "t-en-dub-ok",
+                            "language": "en", "source": "AUDIO_TRACK_SOURCE_CREATOR",
+                            "audioContentTypeString": "dubbed", "status": "PUBLISHED",
+                        },
+                        {
+                            "videoId": "vid1", "audioTrackId": "t-en-desc-fail",
+                            "language": "en", "source": "AUDIO_TRACK_SOURCE_CREATOR",
+                            "audioContentTypeString": "descriptive", "status": "AUDIO_TRACK_STATUS_FAILED",
+                        },
+                        {
+                            "videoId": "vid1", "audioTrackId": "t-vi-dub-proc",
+                            "language": "vi", "source": "AUDIO_TRACK_SOURCE_CREATOR",
+                            "audioContentTypeString": "dubbed", "status": "PROCESSING",
+                        },
+                    ],
+                }
+                events = []
+                fail_descriptive = [True]
+
+                def fake_delete(video_id, channel_id, track_ids):
+                    events.append(("delete", tuple(track_ids)))
+                    return 200
+
+                def fake_add(*, id_video, channel_id, file_name, language, audio_content_type, **_kwargs):
+                    events.append(("add", audio_content_type, language))
+                    if fail_descriptive[0] and audio_content_type == "descriptive" and language == "en":
+                        raise RuntimeError("transient upload error")
+                    return 200
+
+                with (
+                    patch("src.audio_recovery.state_manager", manager),
+                    patch("src.state_manager.get_data_dir", return_value=Path(folder)),
+                    patch("src.audio_recovery._get_registered_video_scan_statuses", return_value=({"vid1": True}, set())) as vis,
+                    patch("src.audio_recovery.update_audio_module._get_video_translation_payload", return_value=payload),
+                    patch("src.audio_recovery.update_audio_module._get_video_info", return_value=SimpleNamespace(duration_ms=60000, title="Song")),
+                    patch("src.audio_recovery.multiply_audio", side_effect=lambda *, output_file, **_kw: Path(output_file).write_bytes(b"mp3")),
+                    patch("src.audio_recovery.update_audio_module.delete_track_ids", side_effect=fake_delete),
+                    patch("src.audio_recovery.update_audio_module.add", side_effect=fake_add),
+                ):
+                    manager.save_state("audio_recovery", saved_state)
+                    first = await run_audio_recovery_cycle(
+                        now=datetime(2026, 12, 24, 23, 0).timestamp(),
+                        schedule_slot="2026-12-24T23:00",
+                    )
+                    self.assertEqual(
+                        events,
+                        [
+                            ("delete", ("t-en-desc-fail",)),
+                            ("add", "descriptive", "en"),
+                            ("add", "descriptive", "vi"),
+                        ],
+                    )
+                    self.assertEqual(first["failed"], 1)
+                    self.assertEqual(first["repaired"], 1)
+                    self.assertEqual(
+                        manager.load_state("audio_recovery")["entries"]["ch1"]["vid1"]["last_processed_slot"],
+                        "2026-12-24T23:00",
+                    )
+
+                    events.clear()
+                    vis.reset_mock()
+                    repeat = await run_audio_recovery_cycle(
+                        now=datetime(2026, 12, 24, 23, 5).timestamp(),
+                        schedule_slot="2026-12-24T23:00",
+                    )
+                    self.assertEqual(events, [])
+                    vis.assert_not_called()
+                    self.assertEqual(repeat["repaired"], 0)
+
+                    fail_descriptive[0] = False
+                    events.clear()
+                    next_run = await run_audio_recovery_cycle(
+                        now=datetime(2026, 12, 25, 7, 0).timestamp(),
+                        schedule_slot="2026-12-25T07:00",
+                    )
+                    self.assertEqual(next_run["repaired"], 2)
+                    self.assertEqual(next_run["failed"], 0)
+                    self.assertEqual(
+                        events,
+                        [
+                            ("delete", ("t-en-desc-fail",)),
+                            ("add", "descriptive", "en"),
+                            ("add", "descriptive", "vi"),
+                        ],
+                    )
+            finally:
+                if manager._conn is not None:
+                    manager._conn.close()
 
     async def test_non_public_video_stays_registered_until_it_becomes_public(self):
         state = {

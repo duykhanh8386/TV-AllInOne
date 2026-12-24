@@ -74,21 +74,28 @@ class VideoPublishingModule(VideoTitleModule):
         channel = get_channels_info(channel_id)
         if not channel or channel.id != channel_id:
             raise ValueError("Không tìm thấy phiên kênh. Load lại kênh trước khi tiếp tục.")
-        token = self._get_session_token(channel)
-        context = self._current_studio_context(channel, token)
-        payload = {"encryptedVideoId": video_id, "context": context,
-                   "delegationContext": dict(context["user"]["delegationContext"]),
-                   "videoReadMask": {"videoId": True, "channelId": True, "title": True, "description": True,
-                                     "privacy": True, "draftStatus": True, "scheduledPublishingDetails": {"all": True},
-                                     "thumbnailDetails": {"all": True}, "thumbnailEditorState": {"all": True}}, **fields}
-        headers = {"origin": "https://studio.youtube.com", "content-type": "application/json",
-                   "cookie": channel.cookie_string(), "authorization": studio_authorization_header(channel.cookies),
-                   "user-agent": context["client"].get("userAgent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/139.0.0.0 Safari/537.36",
-                   "referer": f"https://studio.youtube.com/video/{video_id}/edit"}
+        def build_request(active_channel, token: str):
+            context = self._current_studio_context(active_channel, token)
+            payload = {"encryptedVideoId": video_id, "context": context,
+                       "delegationContext": dict(context["user"]["delegationContext"]),
+                       "videoReadMask": {"videoId": True, "channelId": True, "title": True, "description": True,
+                                         "privacy": True, "draftStatus": True, "scheduledPublishingDetails": {"all": True},
+                                         "thumbnailDetails": {"all": True}, "thumbnailEditorState": {"all": True}}, **fields}
+            headers = {"origin": "https://studio.youtube.com", "content-type": "application/json",
+                       "cookie": active_channel.cookie_string(), "authorization": studio_authorization_header(active_channel.cookies),
+                       "user-agent": context["client"].get("userAgent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/139.0.0.0 Safari/537.36",
+                       "referer": f"https://studio.youtube.com/video/{video_id}/edit"}
+            return (
+                "https://studio.youtube.com/youtubei/v1/video_manager/metadata_update?alt=json",
+                headers,
+                payload,
+            )
+
         result = None
         try:
-            response = post_with_stop("https://studio.youtube.com/youtubei/v1/video_manager/metadata_update?alt=json",
-                                      headers=headers, json=payload)
+            response = self._post_studio_with_token_retry(
+                channel, build_request, post_fn=post_with_stop
+            )
             result = _response_json_or_error(response, message)
             if result.get("error") or result.get("success") is False:
                 raise YouTubeRequestError("YouTube từ chối lưu thay đổi.", status_code=response.status_code)

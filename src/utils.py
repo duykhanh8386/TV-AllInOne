@@ -774,6 +774,8 @@ def get_channels_info(channel_id: str | None = None) -> list[ChannelInfo] | Chan
             overlay_png=rec.get("overlay_png", ""),
             owner_email=rec.get("owner_email", ""),
             studio_context=rec.get("studio_context", {}),
+            session_token=rec.get("session_token", ""),
+            session_token_updated_at=int(rec.get("session_token_updated_at") or 0),
         )
     rows = channel_store.list_channels()
     channels = []
@@ -788,6 +790,8 @@ def get_channels_info(channel_id: str | None = None) -> list[ChannelInfo] | Chan
             overlay_png=r.get("overlay_png", ""),
             owner_email=r.get("owner_email", ""),
             studio_context=r.get("studio_context", {}),
+            session_token=r.get("session_token", ""),
+            session_token_updated_at=int(r.get("session_token_updated_at") or 0),
         ))
     logger.info(f"Total channels loaded: {len(channels)}")
     return channels
@@ -1027,3 +1031,96 @@ def get_request_payload_from_performance_log(driver, url_substring: str, timeout
         else:
             run_context.wait(poll_interval)
     raise TimeoutError(f"Không tìm thấy request chứa '{url_substring}' sau {timeout}s")
+
+
+def extract_session_token_from_studio_context(
+    studio_context,
+    *,
+    expected_channel_id: str = "",
+) -> str:
+    """Extract ``request.sessionInfo.token`` if it belongs to *expected_channel_id*."""
+    if not isinstance(studio_context, dict):
+        return ""
+    clean_expected = str(expected_channel_id or "").strip()
+    user = studio_context.get("user")
+    if clean_expected and isinstance(user, dict):
+        delegation = user.get("delegationContext")
+        if isinstance(delegation, dict):
+            captured_id = str(delegation.get("externalChannelId") or "").strip()
+            if captured_id and captured_id != clean_expected:
+                return ""
+    request_block = studio_context.get("request")
+    if not isinstance(request_block, dict):
+        return ""
+    session_info = request_block.get("sessionInfo")
+    if not isinstance(session_info, dict):
+        return ""
+    return str(session_info.get("token") or "").strip()
+
+
+_SESSION_TOKEN_EXCLUDED_ENDPOINTS = (
+    "att/esr",
+    "get_web_reauth_url",
+    "ars/grst",
+)
+
+
+def get_session_token_from_performance_log(
+    driver,
+    channel_id: str,
+    *,
+    timeout: float = 2.5,
+    poll_interval: float = 0.25,
+) -> str:
+    """Return the first live Studio ``sessionInfo.token`` matching *channel_id*."""
+    get_log = getattr(driver, "get_log", None)
+    if not callable(get_log):
+        return ""
+    clean_channel_id = str(channel_id or "").strip()
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    run_context = current_run_context()
+    while True:
+        if run_context is not None:
+            run_context.checkpoint()
+        try:
+            entries = get_log("performance") or []
+        except TaskStopped:
+            raise
+        except Exception:
+            return ""
+        for entry in entries:
+            try:
+                msg = json.loads(entry["message"])
+                message = msg.get("message", {})
+                if message.get("method") != "Network.requestWillBeSent":
+                    continue
+                request = message.get("params", {}).get("request", {})
+                url = str(request.get("url") or "")
+                if "studio.youtube.com/youtubei/v1/" not in url:
+                    continue
+                if any(excluded in url for excluded in _SESSION_TOKEN_EXCLUDED_ENDPOINTS):
+                    continue
+                if str(request.get("method") or "").upper() != "POST":
+                    continue
+                post_data = request.get("postData")
+                if not post_data:
+                    continue
+                payload = json.loads(post_data)
+                if not isinstance(payload, dict):
+                    continue
+                token = extract_session_token_from_studio_context(
+                    payload.get("context"),
+                    expected_channel_id=clean_channel_id,
+                )
+                if token:
+                    return token
+            except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+                continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ""
+        wait_time = min(max(0.0, float(poll_interval)), remaining)
+        if run_context is None:
+            time.sleep(wait_time)
+        else:
+            run_context.wait(wait_time)

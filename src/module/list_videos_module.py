@@ -56,9 +56,11 @@ class ListVideosModule(IModule):
         channel_info = get_channels_info(channel_id)
         if channel_info is None:
             raise ValueError(f"Channel '{channel_id}' not found in database")
-        cookie_string = channel_info.cookie_string()
-        session_token = self._get_session_token(channel_info)
-        payload = {"filter": {"and": {"operands": [{"channelIdIs": {"value": channel_info.id}},
+        last_request: dict = {}
+
+        def build_request(active_channel, session_token: str):
+            cookie_string = active_channel.cookie_string()
+            payload = {"filter": {"and": {"operands": [{"channelIdIs": {"value": active_channel.id}},
     {"videoOriginIs": {"value": "VIDEO_ORIGIN_UPLOAD"}},
     {"not": {"operand": {"tvfilmTypeIs": {"value": "VIDEO_TVFILM_TYPE_MOVIE"}}}},
     {"not": {"operand": {"tvfilmTypeIs": {"value": "VIDEO_TVFILM_TYPE_EPISODE"}}}},
@@ -68,61 +70,67 @@ class ListVideosModule(IModule):
     "privacy": True, "contentOwnershipModelSettings": {"all": True}, "contentType": True,
     "publicShorts": {"all": True}, "podcastRssMetadata": {"all": True}, "videoLinkageShortsAttribution": {"all": True}, "alteredContentSettings": {"all": True}, "superfansOnly": {"all": True}, "tvfilmMetadata": {"all": True}, "videoCreatorExperiment": {"all": True}, "responseStatus": {"all": True}, "statusDetails": {"all": True}, "description": True, "titleFormattedString": {"all": True}, "descriptionDetails": {"all": True}, "descriptionFormattedString": {"all": True}, "titleDetails": {"all": True},
     "videoDurationMs": True, "publicMetrics": {"all": True}, "audienceRestriction": {"all": True}, "releaseInfo": {"all": True}, "privateMetrics": {"dislikeCount": True}, "monetization": {"all": True}, "selfCertification": {"all": True}, "allRestrictions": {"all": True}, "mfkSettings": {"all": True}, "inlineEditProcessingStatus": True, "videoPrechecks": {"all": True}, "videoStreamUrl": True, "thumbnailEditorState": {"all": True}, "videoResolutions": {"all": True},
-    "shorts": {"all": True}, "scheduledPublishingDetails": {"all": True}, "visibility": {"all": True}, "privateShare": {"all": True}, "sponsorsOnly": {"all": True}, "unlistedExpired": True, "videoTrailers": {"all": True}, "remix": {"isSource": True}, "isPaygated": True}, "context": {"client": {"clientName": 62, "clientVersion": "1.20260520.00.00", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 1920, "screenHeightPoints": 150, "screenPixelDensity": 1, "screenDensityFloat": 1}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": self.EATS, "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": channel_info.delegated_session_id, "delegationContext": {"externalChannelId": channel_info.id, "roleType": {"channelRoleType": channel_info.role}}, "serializedDelegationContext": ""}, "clickTracking": {"visualElement": {"veType": 31_402}}, "clientScreenNonce": self.CLIENT_SCREEN_NONCE}}
-        payload["context"] = self._current_studio_context(channel_info, session_token, base_context=payload["context"])
-        payload["mask"]["scheduledCreatorVisibility"] = {"all": True}
-        operands = payload["filter"]["and"]["operands"]
-        if include_all_origins:
-            operands[:] = [operand for operand in operands if "videoOriginIs" not in operand]
-        extra_status_filter = False
-        if draft_only:
-            operands.insert(1, {"isDraft": {}})
-        elif scheduled_only:
-            operands.insert(1, {"isScheduledToBePublic": {}})
-            extra_status_filter = True
-        elif public_only:
-            operands.insert(
-                1,
-                {
-                    "and": {
-                        "operands": [
-                            {"privacyIs": {"value": "VIDEO_PRIVACY_PUBLIC"}},
-                            {"not": {"operand": {"isDraft": {}}}},
-                            {"not": {"operand": {"isScheduledToBePublic": {}}}},
-                        ]
-                    }
-                },
-            )
-            extra_status_filter = True
-        elif exclude_public:
-            operands.insert(
-                1,
-                {
-                    "or": {
-                        "operands": [
-                            {"isDraft": {}},
-                            {"isScheduledToBePublic": {}},
-                            {"privacyIs": {"value": "VIDEO_PRIVACY_PRIVATE"}},
-                            {"privacyIs": {"value": "VIDEO_PRIVACY_UNLISTED"}},
-                        ]
-                    }
-                },
-            )
-            extra_status_filter = True
-        payload["mask"].update({"copyrightSummary": {"all": True}, "claimDetails": {"all": True}})
-        headers = {"origin": "https://studio.youtube.com", "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36", "cookie": cookie_string, "content-type": "application/json", "authorization": studio_authorization_header(channel_info.cookies)}
-        headers["user-agent"] = payload["context"]["client"].get("userAgent") or headers["user-agent"]
-        if page_token:
-            payload["pageToken"] = page_token
-        url = "https://studio.youtube.com/youtubei/v1/creator/list_creator_videos?alt=json"
+    "shorts": {"all": True}, "scheduledPublishingDetails": {"all": True}, "visibility": {"all": True}, "privateShare": {"all": True}, "sponsorsOnly": {"all": True}, "unlistedExpired": True, "videoTrailers": {"all": True}, "remix": {"isSource": True}, "isPaygated": True}, "context": {"client": {"clientName": 62, "clientVersion": "1.20260520.00.00", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 1920, "screenHeightPoints": 150, "screenPixelDensity": 1, "screenDensityFloat": 1}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": self.EATS, "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": active_channel.delegated_session_id, "delegationContext": {"externalChannelId": active_channel.id, "roleType": {"channelRoleType": active_channel.role}}, "serializedDelegationContext": ""}, "clickTracking": {"visualElement": {"veType": 31_402}}, "clientScreenNonce": self.CLIENT_SCREEN_NONCE}}
+            payload["context"] = self._current_studio_context(active_channel, session_token, base_context=payload["context"])
+            payload["mask"]["scheduledCreatorVisibility"] = {"all": True}
+            operands = payload["filter"]["and"]["operands"]
+            if include_all_origins:
+                operands[:] = [operand for operand in operands if "videoOriginIs" not in operand]
+            if draft_only:
+                operands.insert(1, {"isDraft": {}})
+            elif scheduled_only:
+                operands.insert(1, {"isScheduledToBePublic": {}})
+            elif public_only:
+                operands.insert(
+                    1,
+                    {
+                        "and": {
+                            "operands": [
+                                {"privacyIs": {"value": "VIDEO_PRIVACY_PUBLIC"}},
+                                {"not": {"operand": {"isDraft": {}}}},
+                                {"not": {"operand": {"isScheduledToBePublic": {}}}},
+                            ]
+                        }
+                    },
+                )
+            elif exclude_public:
+                operands.insert(
+                    1,
+                    {
+                        "or": {
+                            "operands": [
+                                {"isDraft": {}},
+                                {"isScheduledToBePublic": {}},
+                                {"privacyIs": {"value": "VIDEO_PRIVACY_PRIVATE"}},
+                                {"privacyIs": {"value": "VIDEO_PRIVACY_UNLISTED"}},
+                            ]
+                        }
+                    },
+                )
+            payload["mask"].update({"copyrightSummary": {"all": True}, "claimDetails": {"all": True}})
+            headers = {"origin": "https://studio.youtube.com", "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36", "cookie": cookie_string, "content-type": "application/json", "authorization": studio_authorization_header(active_channel.cookies)}
+            headers["user-agent"] = payload["context"]["client"].get("userAgent") or headers["user-agent"]
+            if page_token:
+                payload["pageToken"] = page_token
+            url = "https://studio.youtube.com/youtubei/v1/creator/list_creator_videos?alt=json"
+            last_request.update(url=url, headers=headers, payload=payload, operands=operands)
+            return url, headers, payload
+
+        extra_status_filter = bool(scheduled_only or public_only or exclude_public)
         try:
-            response = post_with_stop(url, headers=headers, json=payload)
+            response = self._post_studio_with_token_retry(
+                channel_info, build_request, post_fn=post_with_stop
+            )
             res = _response_json_or_error(response, "channel video scan")
         except YouTubeRequestError as exc:
-            if extra_status_filter and exc.status_code == 400:
+            if extra_status_filter and exc.status_code == 400 and last_request.get("operands"):
                 logger.warning("Retrying channel video scan without extra status filter after HTTP 400")
-                operands.pop(1)
-                response = post_with_stop(url, headers=headers, json=payload)
+                last_request["operands"].pop(1)
+                response = post_with_stop(
+                    last_request["url"],
+                    headers=last_request["headers"],
+                    json=last_request["payload"],
+                )
                 res = _response_json_or_error(response, "channel video scan")
             else:
                 raise

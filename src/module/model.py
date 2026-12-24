@@ -40,6 +40,8 @@ class ChannelInfo:
     overlay_png: str = ""
     owner_email: str = ""
     studio_context: dict = field(default_factory=dict)
+    session_token: str = ""
+    session_token_updated_at: int = 0
 
     def cookie_string(self) -> str:
         """Return cookies formatted as a single header string."""

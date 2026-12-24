@@ -16,7 +16,6 @@ from src.audio_recovery import (
     get_audio_recovery_registry_items,
     get_audio_recovery_state,
     get_channel_refresh_alerts,
-    run_audio_recovery_cycle,
     set_audio_recovery_scan_preferences,
     set_audio_recovery_items_enabled,
 )
@@ -209,8 +208,7 @@ def create_studio_content(*, reload_alerts: bool = False):
                         else:
                             validated_channel_ids.append(channel_id)
 
-            if acknowledge_channel_refresh(validated_channel_ids):
-                asyncio.create_task(run_audio_recovery_cycle())
+            acknowledge_channel_refresh(validated_channel_ids)
             if operation in {"reload_selected", "reload_alerts"}:
                 requested_count = len(include_channel_ids)
                 missing_count = len(report.missing_channel_ids)

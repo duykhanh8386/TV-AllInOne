@@ -10,6 +10,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
@@ -75,6 +76,9 @@ RECOVERY_VIDEO_SCOPE_LABELS = {
 }
 DEFAULT_RECOVERY_INTERVAL_SECONDS = 0
 MONITOR_IDLE_POLL_SECONDS = 1.0
+MONITOR_SCHEDULE_POLL_SECONDS = 30.0
+AUTO_REGISTRY_SCHEDULE_HOURS = (7, 23)
+AUTO_REGISTRY_SLOT_GRACE_SECONDS = 15 * 60
 MAX_CONCURRENT_RECOVERY_CHANNELS = 3
 DEFAULT_RECOVERY_RETRY_COOLDOWN_SECONDS = 0
 DEFAULT_INITIAL_RECOVERY_GRACE_SECONDS = 0
@@ -259,6 +263,10 @@ _RUNTIME_STATUS = {
     "completed_pass_count": 0,
     "waiting_channel_count": 0,
     "continuous": False,
+    "schedule_hours": list(AUTO_REGISTRY_SCHEDULE_HOURS),
+    "next_scheduled_run_at": None,
+    "last_scheduled_slot": "",
+    "current_schedule_slot": "",
     "_channel_passes": {},
     "_channel_jobs": {},
     "_channel_results": {},
@@ -600,6 +608,8 @@ def _default_state() -> dict:
         "stale_processing_seconds": DEFAULT_STALE_PROCESSING_SECONDS,
         "entries": {},
         "channel_refresh_alerts": {},
+        "last_scheduled_slot": "",
+        "last_scheduled_run_at": None,
         "last_cycle_at": None,
         "last_cycle_result": {},
     }
@@ -652,6 +662,7 @@ def _load_state() -> dict:
     state["retry_cooldown_seconds"] = DEFAULT_RECOVERY_RETRY_COOLDOWN_SECONDS
     state["initial_grace_seconds"] = DEFAULT_INITIAL_RECOVERY_GRACE_SECONDS
     state["stale_processing_seconds"] = DEFAULT_STALE_PROCESSING_SECONDS
+    state["last_scheduled_slot"] = str(state.get("last_scheduled_slot") or "").strip()
     if sync_registry_metadata(state, time.time()):
         if not state_manager.save_state(RECOVERY_STATE_NAME, state):
             logger.error("Could not persist registry enrollment dates")
@@ -1932,16 +1943,150 @@ def _record_processing_observations(
     return warnings
 
 
-def _registry_pending_entries(state: dict, channel_id: str, now: float) -> dict:
+def format_schedule_slot(dt: datetime) -> str:
+    """Format a local scheduled Auto Registry slot identifier."""
+    return dt.strftime("%Y-%m-%dT%H:00")
+
+
+def active_schedule_slot(
+    now: float | None = None,
+    *,
+    grace_seconds: float = AUTO_REGISTRY_SLOT_GRACE_SECONDS,
+) -> str | None:
+    """Return the active 07:00 or 23:00 local slot if *now* is inside its grace window."""
+    timestamp = time.time() if now is None else float(now)
+    now_dt = datetime.fromtimestamp(timestamp)
+    today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    for day_offset in (-1, 0):
+        day = today + timedelta(days=day_offset)
+        for hour in AUTO_REGISTRY_SCHEDULE_HOURS:
+            slot_dt = day.replace(hour=hour, minute=0, second=0, microsecond=0)
+            elapsed = (now_dt - slot_dt).total_seconds()
+            if 0 <= elapsed < grace_seconds:
+                return format_schedule_slot(slot_dt)
+    return None
+
+
+def next_scheduled_run_timestamp(
+    now: float | None = None,
+    *,
+    last_scheduled_slot: str = "",
+) -> float:
+    """Return the next due or upcoming 07:00 / 23:00 local timestamp."""
+    timestamp = time.time() if now is None else float(now)
+    now_dt = datetime.fromtimestamp(timestamp)
+    today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    last_slot = str(last_scheduled_slot or "").strip()
+    candidates: list[datetime] = []
+    for day_offset in (-1, 0, 1):
+        day = today + timedelta(days=day_offset)
+        for hour in AUTO_REGISTRY_SCHEDULE_HOURS:
+            candidates.append(day.replace(hour=hour, minute=0, second=0, microsecond=0))
+    for slot_dt in sorted(candidates):
+        slot_key = format_schedule_slot(slot_dt)
+        if last_slot and slot_key == last_slot:
+            continue
+        elapsed = (now_dt - slot_dt).total_seconds()
+        if 0 <= elapsed < AUTO_REGISTRY_SLOT_GRACE_SECONDS:
+            return slot_dt.timestamp()
+        if slot_dt > now_dt:
+            return slot_dt.timestamp()
+    tomorrow = today + timedelta(days=1)
+    return tomorrow.replace(
+        hour=AUTO_REGISTRY_SCHEDULE_HOURS[0], minute=0, second=0, microsecond=0
+    ).timestamp()
+
+
+def is_scheduled_slot_due(state: dict, now: float | None = None) -> str | None:
+    """Return the due slot key when Auto Registry is enabled and hasn't run this slot."""
+    if not state.get("enabled", True):
+        return None
+    slot = active_schedule_slot(now)
+    if not slot:
+        return None
+    if str(state.get("last_scheduled_slot") or "").strip() == slot:
+        return None
+    return slot
+
+
+def _record_scheduled_slot_started(schedule_slot: str, started_at: float) -> None:
+    clean_slot = str(schedule_slot or "").strip()
+    if not clean_slot:
+        return
+    with _STATE_LOCK:
+        state = _load_state()
+        state["last_scheduled_slot"] = clean_slot
+        state["last_scheduled_run_at"] = float(started_at)
+        state_manager.save_state(RECOVERY_STATE_NAME, state)
+    with _RUNTIME_STATUS_LOCK:
+        _RUNTIME_STATUS["last_scheduled_slot"] = clean_slot
+
+
+def _mark_videos_processed_in_slot(
+    channel_id: str,
+    video_ids: Iterable[str],
+    schedule_slot: str,
+    processed_at: float,
+) -> None:
+    clean_slot = str(schedule_slot or "").strip()
+    targets = {str(video_id or "").strip() for video_id in video_ids}
+    targets.discard("")
+    if not clean_slot or not targets:
+        return
+    with _STATE_LOCK:
+        state = _load_state()
+        channel_entries = (state.get("entries") or {}).get(channel_id)
+        if not isinstance(channel_entries, dict):
+            return
+        changed = False
+        for video_id in targets:
+            entry = channel_entries.get(video_id)
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("last_processed_slot") != clean_slot:
+                entry["last_processed_slot"] = clean_slot
+                entry["last_slot_scanned_at"] = float(processed_at)
+                changed = True
+        if changed:
+            state_manager.save_state(RECOVERY_STATE_NAME, state)
+
+
+def _registry_entry_eligible_for_slot(entry: dict, audio_types) -> bool:
+    if bool(audio_types) and bool(description_languages(entry)):
+        return True
+    monitor = entry.get("caption_monitor") or {}
+    return isinstance(monitor, dict) and bool(monitor.get("languages"))
+
+
+def _registry_pending_entries(
+    state: dict,
+    channel_id: str,
+    now: float,
+    *,
+    schedule_slot: str | None = None,
+) -> dict:
     entries = (state.get("entries") or {}).get(channel_id) or {}
     if not isinstance(entries, dict):
         return {}
     excluded = set((state.get("disabled_video_ids") or {}).get(channel_id, []))
+    audio_types = enabled_audio_types(state)
+    clean_slot = str(schedule_slot or "").strip()
+    if clean_slot:
+        pending = {
+            video_id: entry
+            for video_id, entry in entries.items()
+            if isinstance(entry, dict)
+            and video_id not in excluded
+            and not registry_expired(state, channel_id, video_id, now)
+            and str(entry.get("last_processed_slot") or "").strip() != clean_slot
+            and _registry_entry_eligible_for_slot(entry, audio_types)
+        }
+        return entries if len(pending) == len(entries) else pending
     pending = {
         video_id: entry for video_id, entry in entries.items()
         if isinstance(entry, dict) and video_id not in excluded
         and not registry_expired(state, channel_id, video_id, now)
-        and registry_work_due(entry, now, enabled_audio_types(state))
+        and registry_work_due(entry, now, audio_types)
     }
     return entries if len(pending) == len(entries) else pending
 
@@ -2382,36 +2527,33 @@ async def _schedule_recovery_channels(
     on_complete: Callable[[], None],
     channel_concurrency: int = MAX_CONCURRENT_RECOVERY_CHANNELS,
     get_time: Callable[[], float] = time.time,
+    schedule_slot: str | None = None,
 ) -> None:
-    """Reuse idle slots unless a queue requires finishing the entire round."""
+    """Run each eligible channel at most once per round."""
     pending = deque(initial_entries)
-    repeats: deque[str] = deque()
     started: set[str] = set()
     running: dict[asyncio.Task, str] = {}
-    retry_at: dict[str, float] = {}
-    queued_round = len(pending) > channel_concurrency
     last_slot_snapshot: tuple[tuple[str, ...], tuple[str, ...]] | None = None
     try:
         while not should_stop():
             latest = get_audio_recovery_state()
             eligible = {
-                channel_id: _registry_pending_entries(latest, channel_id, get_time())
+                channel_id: _registry_pending_entries(
+                    latest, channel_id, get_time(), schedule_slot=schedule_slot
+                )
                 for channel_id, entries in (latest.get("entries") or {}).items()
                 if latest.get("enabled", True) and isinstance(entries, dict)
                 and _channel_is_in_recovery_scope(latest, channel_id)
             }
             eligible = {channel: entries for channel, entries in eligible.items() if entries}
             active_ids = set(running.values())
-            started.intersection_update(set(eligible) | active_ids)
-            pending = deque(channel for channel in pending if channel in eligible and channel not in active_ids)
-            repeats = deque(channel for channel in repeats if channel in eligible and channel not in active_ids)
+            pending = deque(
+                channel for channel in pending
+                if channel in eligible and channel not in active_ids and channel not in started
+            )
             known = started | active_ids | set(pending)
             newcomers = [channel for channel in eligible if channel not in known]
             pending.extend(newcomers)
-            if (newcomers and started) or (pending and repeats):
-                queued_round = True
-            if queued_round:
-                repeats.clear()
 
             def launch(channel_id: str) -> None:
                 index = list(eligible).index(channel_id) + 1
@@ -2424,16 +2566,6 @@ async def _schedule_recovery_channels(
 
             while pending and len(running) < channel_concurrency:
                 launch(pending.popleft())
-            if pending:
-                queued_round = True
-                repeats.clear()
-            if not queued_round:
-                for _ in range(len(repeats)):
-                    channel_id = repeats.popleft()
-                    if len(running) < channel_concurrency and time.monotonic() >= retry_at.get(channel_id, 0):
-                        launch(channel_id)
-                    else:
-                        repeats.append(channel_id)
 
             slot_snapshot = (tuple(sorted(running.values())), tuple(pending))
             if slot_snapshot != last_slot_snapshot:
@@ -2447,20 +2579,14 @@ async def _schedule_recovery_channels(
 
             preferences = _scan_preferences_from_state(latest)
             _update_runtime_status(
-                channel_total=len(set(eligible) | set(running.values())),
+                channel_total=len(started | set(pending)),
                 waiting_channel_count=len(pending),
                 scan_mode=preferences["scan_mode"],
                 video_scan_scope=preferences["video_scan_scope"],
                 selected_channel_ids=preferences["selected_channel_ids"],
             )
             if not running:
-                if queued_round or not eligible:
-                    return
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=MONITOR_IDLE_POLL_SECONDS)
-                except asyncio.TimeoutError:
-                    pass
-                continue
+                return
 
             done, _ = await asyncio.wait(
                 running, timeout=MONITOR_IDLE_POLL_SECONDS,
@@ -2475,14 +2601,8 @@ async def _schedule_recovery_channels(
                         "Audio auto-recovery channel pass finished: channel={} submitted={} errors={} active_other_channels={}",
                         channel_id, report.get("submitted", 0), report.get("errors", 0), len(running),
                     )
-                if not queued_round:
-                    repeats.append(channel_id)
-                    retry_at[channel_id] = time.monotonic() + (
-                        MONITOR_IDLE_POLL_SECONDS
-                        if report.get("errors") or not report.get("scan_performed") else 0
-                    )
                 on_complete()
-            if queued_round and not pending and not running:
+            if not pending and not running:
                 return
             await asyncio.sleep(0)
     finally:
@@ -2492,16 +2612,22 @@ async def _schedule_recovery_channels(
 
 
 async def run_audio_recovery_cycle(
-    *, now: float | None = None, stop_event: asyncio.Event | None = None,
+    *,
+    now: float | None = None,
+    stop_event: asyncio.Event | None = None,
+    schedule_slot: str | None = None,
 ) -> dict:
-    """Scan once, or reuse free channel slots until a queued round finishes."""
+    """Run a single pass per eligible channel and video for the current cycle."""
+    clean_schedule_slot = str(schedule_slot or "").strip()
     if not get_audio_recovery_state().get("enabled", True):
         _update_runtime_status(
             enabled=False, active=False, phase="disabled",
             message="Auto Registry đã tắt",
         )
-        return {"skipped": "disabled", "repaired": 0, "failed": 0}
+        return {"skipped": "disabled", "repaired": 0, "failed": 0, "schedule_slot": clean_schedule_slot}
     cycle_time = float(now if now is not None else time.time())
+    if clean_schedule_slot:
+        _record_scheduled_slot_started(clean_schedule_slot, cycle_time)
     with _RUNTIME_STATUS_LOCK:
         cycle_id = int(_RUNTIME_STATUS.get("cycle_id") or 0) + 1
     final_message = "Đã hoàn tất vòng quét tự động"
@@ -2535,7 +2661,8 @@ async def run_audio_recovery_cycle(
         completed_channel_count=0,
         completed_pass_count=0,
         waiting_channel_count=0,
-        continuous=stop_event is not None,
+        continuous=False,
+        current_schedule_slot=clean_schedule_slot,
         _channel_passes={},
         _channel_jobs={},
         _channel_results={},
@@ -2568,7 +2695,9 @@ async def run_audio_recovery_cycle(
         scan_preferences = _scan_preferences_from_state(state)
         selected_channel_ids = set(scan_preferences["selected_channel_ids"])
         entries_by_channel = {
-            channel_id: _registry_pending_entries(state, channel_id, cycle_time)
+            channel_id: _registry_pending_entries(
+                state, channel_id, cycle_time, schedule_slot=clean_schedule_slot or None
+            )
             for channel_id, video_entries in all_entries_by_channel.items()
             if isinstance(video_entries, dict) and _channel_is_in_recovery_scope(state, channel_id)
         }
@@ -2716,7 +2845,15 @@ async def run_audio_recovery_cycle(
                     eligible_entries = {
                         video_id: entry
                         for video_id, entry in active_entries.items()
-                        if isinstance(entry, dict) and registry_work_due(entry, cycle_time, audio_types)
+                        if isinstance(entry, dict)
+                        and (
+                            (
+                                str(entry.get("last_processed_slot") or "").strip() != clean_schedule_slot
+                                and _registry_entry_eligible_for_slot(entry, audio_types)
+                            )
+                            if clean_schedule_slot
+                            else registry_work_due(entry, cycle_time, audio_types)
+                        )
                     }
                     if not eligible_entries:
                         channel_result["reason"] = "Không có video Active để quét"
@@ -2802,6 +2939,10 @@ async def run_audio_recovery_cycle(
                         for video_id in video_ids
                         if matches_by_video_id.get(video_id) is False and video_id not in expired_ids
                     ]
+                    if clean_schedule_slot and outside_video_scope:
+                        _mark_videos_processed_in_slot(
+                            channel_id, outside_video_scope, clean_schedule_slot, cycle_time
+                        )
                     deferred_video_scope += len(outside_video_scope)
                     deferred_visibility_unknown += len(unresolved_video_ids)
                     if outside_video_scope or unresolved_video_ids or expired_video_ids:
@@ -2870,8 +3011,15 @@ async def run_audio_recovery_cycle(
                         language="",
                         _upload_progress=None,
                     )
-                    video_ids = [video_id for video_id in video_ids
-                                 if any(audio_work_due(eligible_entries[video_id], cycle_time, kind) for kind in audio_types)]
+                    video_ids = [
+                        video_id
+                        for video_id in video_ids
+                        if (
+                            (bool(audio_types) and bool(description_languages(eligible_entries[video_id])))
+                            if clean_schedule_slot
+                            else any(audio_work_due(eligible_entries[video_id], cycle_time, kind) for kind in audio_types)
+                        )
+                    ]
                     batch_size = update_audio_module._TRANSLATION_BATCH_SIZE
                     channel_actions: list[dict] = []
                     for start in range(0, len(video_ids), batch_size):
@@ -2910,8 +3058,24 @@ async def run_audio_recovery_cycle(
                             continue
                         chunk_entries = {video_id: eligible_entries[video_id] for video_id in chunk}
                         actions, unreadable_chunk, observations_by_type = build_registry_recovery_plan(
-                            payload, chunk_entries, chunk, audio_types, cycle_time,
+                            payload,
+                            chunk_entries,
+                            chunk,
+                            audio_types,
+                            cycle_time,
+                            force_live_check=bool(clean_schedule_slot),
                         )
+                        if clean_schedule_slot:
+                            action_video_ids = {action["video_id"] for action in actions}
+                            clean_video_ids = [
+                                video_id
+                                for video_id in chunk
+                                if video_id not in unreadable_chunk and video_id not in action_video_ids
+                            ]
+                            if clean_video_ids:
+                                _mark_videos_processed_in_slot(
+                                    channel_id, clean_video_ids, clean_schedule_slot, cycle_time
+                                )
                         channel_result["scanned_videos"] += len(chunk) - len(unreadable_chunk)
                         if unreadable_chunk:
                             channel_result["errors"] += len(unreadable_chunk)
@@ -3333,6 +3497,10 @@ async def run_audio_recovery_cycle(
                                 if video_owned_guard is not None:
                                     video_owned_guard.release()
                                     video_owned_guard = None
+                                if clean_schedule_slot:
+                                    _mark_videos_processed_in_slot(
+                                        channel_id, [video_id], clean_schedule_slot, cycle_time
+                                    )
                                 if temp_audio_path is not None:
                                     try:
                                         temp_audio_path.unlink(missing_ok=True)
@@ -3398,6 +3566,7 @@ async def run_audio_recovery_cycle(
                     "scan_mode": preferences["scan_mode"],
                     "video_scan_scope": preferences["video_scan_scope"],
                     "scope_skipped_channel_ids": sorted(scope_skipped_channel_ids),
+                    "schedule_slot": clean_schedule_slot,
                 }
                 latest["last_cycle_at"] = float(now if now is not None else time.time())
                 latest["last_cycle_result"] = result
@@ -3416,6 +3585,7 @@ async def run_audio_recovery_cycle(
                 on_complete=save_cycle_result,
                 channel_concurrency=channel_concurrency,
                 get_time=lambda: float(now if now is not None else time.time()),
+                schedule_slot=clean_schedule_slot or None,
             ))
         try:
             await asyncio.shield(channel_group)
@@ -3481,29 +3651,53 @@ async def run_audio_recovery_cycle(
 
 
 async def _monitor_loop(stop_event: asyncio.Event) -> None:
-    # Always run one cycle as soon as the process starts. Persisted
-    # ``last_cycle_at`` is diagnostic only and must not postpone recovery after
-    # the tool has been closed and reopened.
+    """Run Auto Registry automatically only at 07:00 and 23:00 local time."""
     while not stop_event.is_set():
-        idle_wait = MONITOR_IDLE_POLL_SECONDS
+        now_ts = time.time()
         try:
-            result = await run_audio_recovery_cycle(stop_event=stop_event)
-            if result.get("scanned_channels") and not result.get("unreadable"):
-                idle_wait = 0
-        except asyncio.CancelledError:
-            raise
+            state = get_audio_recovery_state()
         except Exception:
-            logger.exception("Unexpected audio auto-recovery monitor error")
-        if stop_event.is_set():
-            break
-        if not idle_wait:
-            # Yield to the UI and cancellation without delaying the next scan.
-            await asyncio.sleep(0)
+            logger.exception("Could not load Auto Registry state in monitor loop")
+            state = {"enabled": True, "last_scheduled_slot": ""}
+        last_slot = str(state.get("last_scheduled_slot") or "").strip()
+        due_slot = is_scheduled_slot_due(state, now=now_ts)
+        next_at = next_scheduled_run_timestamp(now=now_ts, last_scheduled_slot=last_slot)
+        _update_runtime_status(
+            enabled=bool(state.get("enabled", True)),
+            next_scheduled_run_at=next_at,
+            last_scheduled_slot=last_slot,
+        )
+        if due_slot is not None:
+            _record_scheduled_slot_started(due_slot, now_ts)
+            try:
+                await run_audio_recovery_cycle(
+                    stop_event=stop_event,
+                    schedule_slot=due_slot,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Unexpected audio auto-recovery monitor error for slot={}",
+                    due_slot,
+                )
+            after_ts = time.time()
+            _update_runtime_status(
+                next_scheduled_run_at=next_scheduled_run_timestamp(
+                    now=after_ts, last_scheduled_slot=due_slot
+                ),
+                last_scheduled_slot=due_slot,
+            )
+            if stop_event.is_set():
+                break
             continue
-        # Empty, disabled, blocked, or failed cycles can complete without I/O.
-        # Poll briefly instead of spinning while there is no scan to perform.
+
+        wait_seconds = min(
+            MONITOR_SCHEDULE_POLL_SECONDS,
+            max(MONITOR_IDLE_POLL_SECONDS, next_at - now_ts),
+        )
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=idle_wait)
+            await asyncio.wait_for(stop_event.wait(), timeout=wait_seconds)
         except asyncio.TimeoutError:
             continue
 
@@ -3519,17 +3713,24 @@ def start_audio_recovery_monitor() -> None:
         # A damaged legacy page snapshot must not prevent the monitor from
         # protecting entries which are already in the recovery registry.
         logger.exception("Could not import legacy Add Audio Flow recovery state")
+    state = get_audio_recovery_state()
+    last_slot = str(state.get("last_scheduled_slot") or "").strip()
+    next_at = next_scheduled_run_timestamp(last_scheduled_slot=last_slot)
     _MONITOR_STOP = asyncio.Event()
     _MONITOR_TASK = asyncio.create_task(
         _monitor_loop(_MONITOR_STOP), name="audio-auto-recovery"
     )
     _update_runtime_status(
-        enabled=is_audio_recovery_enabled(),
+        enabled=bool(state.get("enabled", True)),
         monitor_running=True,
         phase="idle",
-        message="Tự động xử lý các loại audio đã bật đang hoạt động",
+        message="Auto Registry theo lịch 07:00 & 23:00 hàng ngày",
+        next_scheduled_run_at=next_at,
+        last_scheduled_slot=last_slot,
     )
-    logger.info("Audio auto-recovery monitor is running (continuous scans, no audio repair delay).")
+    logger.info(
+        "Audio auto-recovery monitor is running (scheduled daily at 07:00 and 23:00; single pass per video)."
+    )
 
 
 def stop_audio_recovery_monitor() -> None:

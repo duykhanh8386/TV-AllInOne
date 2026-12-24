@@ -519,10 +519,10 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
             dubbed_switch = ui.switch("Audio ngôn ngữ", value=True, on_change=change_audio_types)
             description_switch = ui.switch("Âm thanh mô tả", value=True, on_change=change_audio_types)
         ui.label(
+            "Auto Registry chỉ tự động chạy vào 07:00 sáng và 23:00 tối hàng ngày. "
             "Bật một công tắc để xử lý riêng loại đó; bật cả hai để sửa audio lỗi/thiếu rồi bổ sung mô tả cho từng ngôn ngữ. "
             "Audio ngôn ngữ đã dùng được luôn được giữ nguyên. "
-            "Tắt cả hai để ngừng xử lý audio. Lựa chọn được lưu khi mở lại ứng dụng. "
-            "Tool tự tìm file nhạc đầy đủ đã ghép đúng video; tự kiểm tra lại định kỳ mỗi 15 phút để phát hiện track bị YouTube xóa/lỗi."
+            "Tắt cả hai để ngừng xử lý audio. Lựa chọn được lưu khi mở lại ứng dụng."
         ).classes("text-label-m text-muted")
         ui.label("Chế độ quét song song").classes("text-body-s font-medium")
         concurrency_mode_toggle = ui.toggle(
@@ -551,9 +551,8 @@ def create_auto_registry_content(*, on_change: Callable[[], None] | None = None)
             "Các video đăng ký từ trước cũng áp dụng lựa chọn hiện tại."
         ).classes("text-label-m text-muted")
         ui.label(
-            "Track bị lỗi sẽ được xóa đúng loại và ngôn ngữ rồi tải lại file nhạc đầy đủ. "
-            "Audio thiếu hoặc xử lý quá 2 giờ sẽ được thử thêm lại. "
-            "Sau mỗi lượt gửi, tool chờ ít nhất 30 giây trước lượt xác nhận hoặc thử lại tiếp theo."
+            "Mỗi khung giờ (07:00 hoặc 23:00), mỗi kênh chỉ quét, xóa track lỗi và add lại 1 lần cho mỗi video "
+            "giống thao tác thủ công Xóa & thêm audio — không tự động add lặp lại mãi cho tới khi hoàn tất."
         ).classes("text-label-m text-warn")
         ui.label(
             "Mặc định tự động quét tất cả các kênh Active. Kênh Deactive vẫn ở trong "

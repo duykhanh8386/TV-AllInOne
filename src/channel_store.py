@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS channels (
     cookies_expires_at    INTEGER,
     owner_email           TEXT NOT NULL DEFAULT '',
     studio_context_json   TEXT NOT NULL DEFAULT '{}',
+    session_token         TEXT NOT NULL DEFAULT '',
+    session_token_updated_at INTEGER NOT NULL DEFAULT 0,
     created_at            INTEGER NOT NULL,
     updated_at            INTEGER NOT NULL
 )
@@ -71,6 +73,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE channels ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''")
     if "studio_context_json" not in cols:
         conn.execute("ALTER TABLE channels ADD COLUMN studio_context_json TEXT NOT NULL DEFAULT '{}'")
+    if "session_token" not in cols:
+        conn.execute("ALTER TABLE channels ADD COLUMN session_token TEXT NOT NULL DEFAULT ''")
+    if "session_token_updated_at" not in cols:
+        conn.execute("ALTER TABLE channels ADD COLUMN session_token_updated_at INTEGER NOT NULL DEFAULT 0")
     conn.commit()
 
 
@@ -99,6 +105,12 @@ def _row_to_record(row: sqlite3.Row) -> dict:
         "cookies_expires_at": row["cookies_expires_at"],
         "owner_email": row["owner_email"] or "",
         "studio_context": studio_context if isinstance(studio_context, dict) else {},
+        "session_token": (
+            row["session_token"] if "session_token" in row.keys() else ""
+        ) or "",
+        "session_token_updated_at": int(
+            (row["session_token_updated_at"] if "session_token_updated_at" in row.keys() else 0) or 0
+        ),
         "overlay_png": (
             row["overlay_png"] if "overlay_png" in row.keys() else ""
         ) or "",
@@ -114,6 +126,10 @@ class ChannelStore:
         self._db_path = Path(db_path) if db_path is not None else _default_db_path()
         self._conn = None
         self._lock = threading.RLock()
+
+    def is_initialized(self) -> bool:
+        with self._lock:
+            return self._conn is not None
 
     def init_db(self) -> None:
         with self._lock:
@@ -145,6 +161,12 @@ class ChannelStore:
         studio_context_json = json.dumps(
             studio_context if isinstance(studio_context, dict) else {}, ensure_ascii=False
         )
+        session_token = str(record.get("session_token") or "").strip()
+        session_token_updated_at = (
+            int(record.get("session_token_updated_at") or now)
+            if session_token
+            else 0
+        )
 
         with self._lock:
             self.conn.execute(
@@ -152,8 +174,9 @@ class ChannelStore:
                 INSERT INTO channels (
                     id, name, img_src, sapisidhash, delegated_session_id,
                     role, challenge, botguardResponse, cookies_json, cookies_expires_at,
-                    owner_email, studio_context_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    owner_email, studio_context_json, session_token, session_token_updated_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name,
                     img_src=excluded.img_src,
@@ -168,6 +191,8 @@ class ChannelStore:
                         THEN excluded.owner_email ELSE channels.owner_email END,
                     studio_context_json=CASE WHEN excluded.studio_context_json != '{}'
                         THEN excluded.studio_context_json ELSE channels.studio_context_json END,
+                    session_token=excluded.session_token,
+                    session_token_updated_at=excluded.session_token_updated_at,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -183,11 +208,37 @@ class ChannelStore:
                     cookies_expires_at,
                     owner_email,
                     studio_context_json,
+                    session_token,
+                    session_token_updated_at,
                     now,
                     now,
                 ),
             )
             self.conn.commit()
+
+    def set_session_token(
+        self,
+        channel_id: str,
+        session_token: str,
+        *,
+        updated_at: int | None = None,
+    ) -> None:
+        """Persist only the channel's active Studio session token."""
+        clean_channel_id = str(channel_id or "").strip()
+        clean_token = str(session_token or "").strip()
+        if not clean_channel_id:
+            return
+        ts = int(time.time() if updated_at is None else updated_at) if clean_token else 0
+        with self._lock:
+            self.conn.execute(
+                "UPDATE channels SET session_token=?, session_token_updated_at=? WHERE id=?",
+                (clean_token, ts, clean_channel_id),
+            )
+            self.conn.commit()
+
+    def clear_session_token(self, channel_id: str) -> None:
+        """Remove a stored Studio session token without touching other fields."""
+        self.set_session_token(channel_id, "")
 
     def list_channels(self) -> list[dict]:
         with self._lock:

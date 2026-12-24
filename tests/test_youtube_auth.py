@@ -300,5 +300,496 @@ class BrowserChannelRefreshTests(unittest.TestCase):
         driver.quit.assert_called_once()
 
 
+class SessionTokenPersistenceAndReuseTests(unittest.TestCase):
+    def setUp(self):
+        self.channel_id = "persistence-reuse-test"
+        self.addCleanup(IModule.invalidate_session_token_cache, self.channel_id)
+        self.module = IModule()
+
+    def _channel(self, *, session_token="", session_token_updated_at=0):
+        return SimpleNamespace(
+            id=self.channel_id,
+            name="Persist Test",
+            role="CREATOR_CHANNEL_ROLE_TYPE_OWNER",
+            delegated_session_id="delegate-1",
+            challenge="challenge-1",
+            botguardResponse="guard-1",
+            cookies=[{"name": "SAPISID", "value": "cookie-persist"}],
+            cookie_string=lambda: "SAPISID=cookie-persist",
+            studio_context={
+                "client": {"clientName": 62, "clientVersion": "browser-1", "userAgent": "browser-agent"},
+                "user": {
+                    "onBehalfOfUser": "delegate-1",
+                    "delegationContext": {
+                        "externalChannelId": self.channel_id,
+                        "roleType": {"channelRoleType": "CREATOR_CHANNEL_ROLE_TYPE_OWNER"},
+                    },
+                },
+                "request": {"eats": "browser-eats"},
+            },
+            session_token=session_token,
+            session_token_updated_at=session_token_updated_at,
+        )
+
+    def _response(self, status, body):
+        return SimpleNamespace(status_code=status, json=lambda: body, text=str(body))
+
+    def test_long_ttl_reuses_token_past_old_two_minute_limit(self):
+        channel = self._channel()
+        now_mono = [1000.0]
+        now_wall = [1700000000.0]
+
+        def post(url, **_kwargs):
+            if "/att/esr" in url:
+                return self._response(200, {"ctx": "attestation"})
+            if "get_web_reauth_url" in url:
+                return self._response(200, {"encodedReauthProofToken": "proof", "sessionRiskCtx": "risk"})
+            return self._response(200, {"sessionToken": f"tok-{int(now_mono[0])}"})
+
+        with (
+            patch("src.module.base.time.monotonic", side_effect=lambda: now_mono[0]),
+            patch("src.module.base.time.time", side_effect=lambda: now_wall[0]),
+            patch("src.module.base.post_with_stop", side_effect=post) as req,
+        ):
+            first = self.module._get_session_token(channel)
+            now_mono[0] += 3 * 60 * 60  # 3 hours (well past legacy 120s TTL)
+            now_wall[0] += 3 * 60 * 60
+            second = self.module._get_session_token(channel)
+            self.assertEqual(first, second)
+            self.assertEqual(req.call_count, 3)
+
+            now_mono[0] += 3 * 60 * 60 + 1  # Just past 6 hour TTL
+            now_wall[0] += 3 * 60 * 60 + 1
+            third = self.module._get_session_token(channel)
+            self.assertNotEqual(third, first)
+            self.assertEqual(req.call_count, 6)
+
+    def test_sqlite_persists_session_token_and_migrates_legacy_db(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from src.channel_store import ChannelStore
+        from src.utils import get_channels_info
+
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "channels.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """CREATE TABLE channels (
+                    id TEXT PRIMARY KEY, name TEXT, img_src TEXT,
+                    sapisidhash TEXT, delegated_session_id TEXT, role TEXT,
+                    challenge TEXT, botguardResponse TEXT,
+                    cookies_json TEXT NOT NULL DEFAULT '[]',
+                    cookies_expires_at INTEGER,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                )"""
+            )
+            conn.execute(
+                "INSERT INTO channels (id, name, cookies_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (self.channel_id, "Legacy", '[{"name":"SAPISID","value":"cookie-persist"}]', 1, 100),
+            )
+            conn.commit()
+            conn.close()
+
+            store = ChannelStore(db_path)
+            try:
+                store.init_db()
+                self.assertEqual(store.get_channel(self.channel_id)["session_token"], "")
+                self.assertEqual(store.get_channel(self.channel_id)["session_token_updated_at"], 0)
+
+                now_ts = int(time.time())
+                store.set_session_token(self.channel_id, "persisted-token", updated_at=now_ts)
+                row_updated = store.conn.execute(
+                    "SELECT updated_at FROM channels WHERE id=?", (self.channel_id,)
+                ).fetchone()["updated_at"]
+                self.assertEqual(row_updated, 100)
+
+                with patch("src.channel_store.channel_store", store):
+                    loaded = get_channels_info(self.channel_id)
+                    self.assertEqual(loaded.session_token, "persisted-token")
+                    self.assertEqual(loaded.session_token_updated_at, now_ts)
+
+                    # Clear RAM cache only to simulate app restart
+                    IModule.invalidate_session_token_cache(self.channel_id, clear_persisted=False)
+                    with patch("src.module.base.post_with_stop") as req:
+                        reused = self.module._get_session_token(loaded)
+                    self.assertEqual(reused, "persisted-token")
+                    req.assert_not_called()
+
+                # Expired persisted token is ignored
+                store.set_session_token(
+                    self.channel_id,
+                    "expired-token",
+                    updated_at=now_ts - int(IModule._SESSION_TOKEN_TTL_SECONDS) - 60,
+                )
+                with patch("src.channel_store.channel_store", store):
+                    expired_channel = get_channels_info(self.channel_id)
+                self.assertIsNone(IModule._persisted_session_token(expired_channel))
+
+                # upsert_channel without session_token clears the old token
+                store.upsert_channel({"id": self.channel_id, "name": "Reloaded"})
+                self.assertEqual(store.get_channel(self.channel_id)["session_token"], "")
+                self.assertEqual(store.get_channel(self.channel_id)["session_token_updated_at"], 0)
+            finally:
+                store.conn.close()
+
+    def test_validate_channel_session_token_probes_browser_token_without_reauth(self):
+        channel = self._channel(
+            session_token="browser-live-token",
+            session_token_updated_at=int(time.time()),
+        )
+        with (
+            patch("src.module.base.get_channels_info", return_value=channel),
+            patch(
+                "src.module.base.post_with_stop",
+                return_value=self._response(200, {"videos": []}),
+            ) as post,
+        ):
+            self.assertTrue(validate_channel_session_token(self.channel_id))
+        post.assert_called_once()
+        self.assertIn("list_creator_videos", post.call_args.kwargs["url"])
+        self.assertEqual(post.call_args.kwargs["json"]["pageSize"], 1)
+        self.assertEqual(
+            post.call_args.kwargs["json"]["context"]["request"]["sessionInfo"]["token"],
+            "browser-live-token",
+        )
+
+    def test_validate_channel_session_token_falls_back_when_probe_returns_401(self):
+        channel = self._channel(
+            session_token="stale-browser-token",
+            session_token_updated_at=int(time.time()),
+        )
+
+        def post(url, **_kwargs):
+            if "list_creator_videos" in url:
+                return self._response(401, {"error": {"message": "unauthenticated"}})
+            if "/att/esr" in url:
+                return self._response(200, {"ctx": "attestation"})
+            if "get_web_reauth_url" in url:
+                return self._response(200, {"encodedReauthProofToken": "proof", "sessionRiskCtx": "risk"})
+            return self._response(200, {"sessionToken": "fresh-minted-token"})
+
+        with (
+            patch("src.module.base.get_channels_info", return_value=channel),
+            patch("src.module.base.post_with_stop", side_effect=post) as req,
+        ):
+            self.assertTrue(validate_channel_session_token(self.channel_id))
+        self.assertEqual(req.call_count, 4)
+
+    def test_browser_refresh_cooldown_prevents_repeated_chrome_spawns(self):
+        channel = self._channel()
+        now_mono = [5000.0]
+        responses = [
+            self._response(200, {"ctx": "first"}),
+            self._response(400, {}),
+            self._response(200, {"ctx": "second"}),
+            self._response(400, {}),
+            self._response(200, {"ctx": "third"}),
+            self._response(400, {}),
+        ]
+        with (
+            patch("src.module.base.time.monotonic", side_effect=lambda: now_mono[0]),
+            patch("src.module.base.post_with_stop", side_effect=responses),
+            patch("src.channel_refresh.refresh_challenge_and_botguard") as refresh,
+            patch("src.module.base.get_channels_info", return_value=channel),
+        ):
+            with self.assertRaises(YouTubeRequestError):
+                self.module._get_session_token(channel)
+            refresh.assert_called_once_with(self.channel_id)
+
+            # Second failure within cooldown does NOT spawn Chrome again
+            now_mono[0] += 60.0
+            with self.assertRaises(YouTubeRequestError):
+                self.module._get_session_token(channel)
+            refresh.assert_called_once_with(self.channel_id)
+
+    def test_browser_refresh_reuses_captured_token_when_probe_succeeds(self):
+        old_channel = self._channel()
+        refreshed_channel = self._channel(
+            session_token="captured-after-refresh",
+            session_token_updated_at=int(time.time()),
+        )
+
+        def post(url, **kwargs):
+            if "/att/esr" in url:
+                return self._response(200, {"ctx": "old-att"})
+            if "get_web_reauth_url" in url:
+                return self._response(400, {"error": {"message": "bad"}})
+            if "list_creator_videos" in url:
+                self.assertEqual(
+                    kwargs["json"]["context"]["request"]["sessionInfo"]["token"],
+                    "captured-after-refresh",
+                )
+                return self._response(200, {"videos": []})
+            raise AssertionError(f"Unexpected call: {url}")
+
+        with (
+            patch("src.module.base.post_with_stop", side_effect=post) as req,
+            patch("src.channel_refresh.refresh_challenge_and_botguard") as refresh,
+            patch("src.module.base.get_channels_info", return_value=refreshed_channel),
+        ):
+            token = self.module._get_session_token(old_channel)
+
+        self.assertEqual(token, "captured-after-refresh")
+        refresh.assert_called_once_with(self.channel_id)
+        self.assertEqual(req.call_count, 3)
+
+    def test_reactive_401_refreshes_once_across_studio_callers(self):
+        from src.module.audio_module import UpdateAudioModule
+        from src.module.list_videos_module import ListVideosModule
+
+        channel = self._channel(
+            session_token="old-cached-token",
+            session_token_updated_at=int(time.time()),
+        )
+        list_module = ListVideosModule()
+        audio_module = UpdateAudioModule()
+
+        # 1) list_all_videos
+        sent_tokens = []
+
+        def list_post(url, **kwargs):
+            tok = kwargs["json"]["context"]["request"]["sessionInfo"]["token"]
+            sent_tokens.append(tok)
+            if len(sent_tokens) == 1:
+                return self._response(401, {"error": {"message": "unauthenticated"}})
+            return self._response(200, {"videos": []})
+
+        def fake_get_token(ch):
+            if IModule._has_cached_session_token(ch):
+                return "old-cached-token"
+            return "fresh-token-1"
+
+        with (
+            patch("src.module.list_videos_module.get_channels_info", return_value=channel),
+            patch("src.module.list_videos_module.post_with_stop", side_effect=list_post),
+            patch.object(list_module, "_get_session_token", side_effect=fake_get_token),
+        ):
+            videos, _ = list_module.list_all_videos(self.channel_id)
+        self.assertEqual(videos, [])
+        self.assertEqual(sent_tokens, ["old-cached-token", "fresh-token-1"])
+
+        # 2) _get_videos_info
+        IModule.invalidate_session_token_cache(self.channel_id)
+        channel = self._channel(
+            session_token="old-cached-token",
+            session_token_updated_at=int(time.time()),
+        )
+        info_tokens = []
+
+        def info_post(url, **kwargs):
+            tok = kwargs["json"]["context"]["request"]["sessionInfo"]["token"]
+            info_tokens.append(tok)
+            if len(info_tokens) == 1:
+                return self._response(401, {"error": {"message": "unauthenticated"}})
+            return self._response(200, {"videos": [{"videoId": "vid1", "channelId": self.channel_id, "title": "T"}]})
+
+        with (
+            patch("src.module.base.get_channels_info", return_value=channel),
+            patch("src.module.base.post_with_stop", side_effect=info_post),
+            patch.object(self.module, "_get_session_token", side_effect=fake_get_token),
+        ):
+            result = self.module._get_videos_info(["vid1"], self.channel_id)
+        self.assertIn("vid1", result)
+        self.assertEqual(info_tokens, ["old-cached-token", "fresh-token-1"])
+
+        # 3) _get_video_translation_payload
+        IModule.invalidate_session_token_cache(self.channel_id)
+        channel = self._channel(
+            session_token="old-cached-token",
+            session_token_updated_at=int(time.time()),
+        )
+        tr_tokens = []
+
+        def tr_post(url, **kwargs):
+            tok = kwargs["json"]["context"]["request"]["sessionInfo"]["token"]
+            tr_tokens.append(tok)
+            if len(tr_tokens) == 1:
+                return self._response(401, {"error": {"message": "unauthenticated"}})
+            return self._response(200, {"videoTranslations": [], "audioTracks": []})
+
+        with (
+            patch("src.module.audio_module.get_channels_info", return_value=channel),
+            patch("src.module.audio_module.post_with_stop", side_effect=tr_post),
+            patch.object(audio_module, "_get_session_token", side_effect=fake_get_token),
+        ):
+            payload = audio_module._get_video_translation_payload(["vid1"], self.channel_id)
+        self.assertEqual(payload, {"videoTranslations": [], "audioTracks": []})
+        self.assertEqual(tr_tokens, ["old-cached-token", "fresh-token-1"])
+
+        # 4) HTTP 403 "Channel not permitted to edit video" must NOT refresh
+        IModule.invalidate_session_token_cache(self.channel_id)
+        channel = self._channel(
+            session_token="old-cached-token",
+            session_token_updated_at=int(time.time()),
+        )
+        with (
+            patch("src.module.audio_module.get_channels_info", return_value=channel),
+            patch(
+                "src.module.audio_module.post_with_stop",
+                return_value=self._response(403, {"error": {"message": "Channel not permitted to edit video"}}),
+            ) as forbidden_post,
+            patch.object(audio_module, "_get_session_token", return_value="old-cached-token") as get_tok,
+        ):
+            with self.assertRaises(Exception):
+                audio_module._get_video_translation_payload(["vid1"], self.channel_id)
+        self.assertEqual(forbidden_post.call_count, 1)
+        get_tok.assert_called_once()
+
+    def test_audio_add_retries_once_on_401_with_cached_token(self):
+        import tempfile
+        from pathlib import Path
+        from src.module.audio_module import AudioUpdateError, UpdateAudioModule
+
+        channel = self._channel(
+            session_token="old-cached-token",
+            session_token_updated_at=int(time.time()),
+        )
+        module = UpdateAudioModule()
+        used_tokens = []
+
+        def fake_get_token(ch):
+            return "old-cached-token" if IModule._has_cached_session_token(ch) else "fresh-add-token"
+
+        def fake_update(**kwargs):
+            used_tokens.append(kwargs["session_token"])
+            if len(used_tokens) == 1:
+                raise AudioUpdateError("HTTP 401", status_code=401)
+            return 200
+
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
+            tf.write(b"fake")
+            audio_path = tf.name
+        try:
+            with (
+                patch("src.module.audio_module.get_channels_info", return_value=channel),
+                patch.object(module, "_get_session_token", side_effect=fake_get_token),
+                patch.object(module, "_audio_upload_snapshot", return_value={}),
+                patch.object(module, "_upload_http", return_value=("https://upload.youtube.com/u", "res-1")),
+                patch.object(module, "_update", side_effect=fake_update),
+                patch.object(module, "_next_upload_http", return_value="final"),
+                patch.object(module, "_verify_audio_upload"),
+            ):
+                status = module.add("vid1", self.channel_id, audio_path, "en", data=None)
+        finally:
+            Path(audio_path).unlink(missing_ok=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(used_tokens, ["old-cached-token", "fresh-add-token"])
+
+    def test_channel_scanner_captures_session_token_and_ignores_wrong_channel(self):
+        import json
+        from src.channel_scanner import ChannelFetcher
+        from src.utils import extract_session_token_from_studio_context
+
+        self.assertEqual(
+            extract_session_token_from_studio_context(
+                {
+                    "user": {"delegationContext": {"externalChannelId": "UC_OTHER"}},
+                    "request": {"sessionInfo": {"token": "wrong-token"}},
+                },
+                expected_channel_id="UC123",
+            ),
+            "",
+        )
+
+        class Driver:
+            current_url = "https://studio.youtube.com/channel/UC123"
+
+            def find_element(self, *_args):
+                return SimpleNamespace(
+                    get_attribute=lambda attr: {
+                        "src": "https://example.com/avatar.png",
+                        "alt": "Music",
+                    }.get(attr)
+                )
+
+            def get_cookies(self):
+                return [{"name": "SAPISID", "value": "test"}]
+
+            def get(self, url):
+                self.current_url = url
+
+            def get_log(self, _name):
+                return [
+                    {
+                        "message": json.dumps(
+                            {
+                                "message": {
+                                    "method": "Network.requestWillBeSent",
+                                    "params": {
+                                        "request": {
+                                            "method": "POST",
+                                            "url": "https://studio.youtube.com/youtubei/v1/creator/list_creator_videos?alt=json",
+                                            "postData": json.dumps(
+                                                {
+                                                    "context": {
+                                                        "user": {"delegationContext": {"externalChannelId": "UC_OTHER"}},
+                                                        "request": {"sessionInfo": {"token": "wrong-token"}},
+                                                    }
+                                                }
+                                            ),
+                                        }
+                                    },
+                                }
+                            }
+                        )
+                    },
+                    {
+                        "message": json.dumps(
+                            {
+                                "message": {
+                                    "method": "Network.requestWillBeSent",
+                                    "params": {
+                                        "request": {
+                                            "method": "POST",
+                                            "url": "https://studio.youtube.com/youtubei/v1/creator/list_creator_videos?alt=json",
+                                            "postData": json.dumps(
+                                                {
+                                                    "context": {
+                                                        "user": {"delegationContext": {"externalChannelId": "UC123"}},
+                                                        "request": {"sessionInfo": {"token": "live-uc123-token"}},
+                                                    }
+                                                }
+                                            ),
+                                        }
+                                    },
+                                }
+                            }
+                        )
+                    },
+                ]
+
+        class ImmediateWait:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def until(self, _condition):
+                return True
+
+        response = SimpleNamespace(
+            url="https://studio.youtube.com/channel/UC123",
+            text='"datasyncId":"123||456","channelRoleType":"CREATOR_CHANNEL_ROLE_TYPE_OWNER"',
+            raise_for_status=lambda: None,
+        )
+        fetcher = ChannelFetcher()
+        fetcher.driver = Driver()
+        fetcher._owner_email = "user@example.com"
+        with (
+            patch("src.channel_scanner.WebDriverWait", ImmediateWait),
+            patch("src.channel_scanner.generate_sapisidhash", return_value="hash"),
+            patch(
+                "src.channel_scanner.get_request_payload_from_performance_log",
+                return_value='{"challenge":"a","botguardResponse":"b"}',
+            ),
+            patch("src.channel_scanner.requests.get", return_value=response),
+            patch("src.channel_scanner.channel_store.upsert_channel") as upsert,
+        ):
+            fetcher._get_channel_info()
+
+        saved = upsert.call_args.args[0]
+        self.assertEqual(saved["session_token"], "live-uc123-token")
+        self.assertGreater(saved["session_token_updated_at"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

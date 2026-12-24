@@ -24,61 +24,62 @@ class DeleteVideoModule(IModule):
         channel_info = get_channels_info(channel_id)
         if channel_info is None:
             raise ValueError(f"Channel '{channel_id}' not found in database")
-        cookie_string = channel_info.cookie_string()
-        session_token = self._get_session_token(channel_info)
-
         url = "https://studio.youtube.com/youtubei/v1/video/delete"
-        headers = {
-            "accept": "*/*",
-            "authorization": studio_authorization_header(channel_info.cookies),
-            "content-type": "application/json",
-            "cookie": cookie_string,
-            "origin": "https://studio.youtube.com",
-            "referer": f"https://studio.youtube.com/channel/{channel_info.id}/videos",
-            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
-            "x-goog-authuser": "0",
-            "x-youtube-client-name": "62",
-            "x-youtube-client-version": "1.20260520.00.00",
-            "x-origin": "https://studio.youtube.com",
-        }
-        payload = {
-            "context": {
-                "client": {
-                    "clientName": 62,
-                    "clientVersion": "1.20260520.00.00",
-                    "hl": "vi",
-                    "gl": "VN",
-                    "experimentsToken": "",
-                    "utcOffsetMinutes": 420,
-                    "userInterfaceTheme": "USER_INTERFACE_THEME_DARK",
-                    "screenWidthPoints": 1920,
-                    "screenHeightPoints": 484,
-                    "screenPixelDensity": 1,
-                    "screenDensityFloat": 1,
-                },
-                "request": {
-                    "returnLogEntry": True,
-                    "internalExperimentFlags": [],
-                    "eats": self.EATS,
-                    "sessionInfo": {"token": session_token},
-                    "consistencyTokenJars": [],
-                },
-                "user": {
-                    "onBehalfOfUser": channel_info.delegated_session_id,
-                    "delegationContext": {
-                        "externalChannelId": channel_info.id,
-                        "roleType": {"channelRoleType": channel_info.role},
-                    },
-                    "serializedDelegationContext": "",
-                },
-                "clickTracking": {"visualElement": {"veType": 31_402}},
-                "clientScreenNonce": self.CLIENT_SCREEN_NONCE,
-            },
-            "videoId": video_id,
-        }
 
-        response = post_with_stop(
-            url, headers=headers, json=payload, params={"alt": "json"}
+        def build_request(active_channel, session_token: str):
+            cookie_string = active_channel.cookie_string()
+            headers = {
+                "accept": "*/*",
+                "authorization": studio_authorization_header(active_channel.cookies),
+                "content-type": "application/json",
+                "cookie": cookie_string,
+                "origin": "https://studio.youtube.com",
+                "referer": f"https://studio.youtube.com/channel/{active_channel.id}/videos",
+                "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+                "x-goog-authuser": "0",
+                "x-youtube-client-name": "62",
+                "x-youtube-client-version": "1.20260520.00.00",
+                "x-origin": "https://studio.youtube.com",
+            }
+            payload = {
+                "context": {
+                    "client": {
+                        "clientName": 62,
+                        "clientVersion": "1.20260520.00.00",
+                        "hl": "vi",
+                        "gl": "VN",
+                        "experimentsToken": "",
+                        "utcOffsetMinutes": 420,
+                        "userInterfaceTheme": "USER_INTERFACE_THEME_DARK",
+                        "screenWidthPoints": 1920,
+                        "screenHeightPoints": 484,
+                        "screenPixelDensity": 1,
+                        "screenDensityFloat": 1,
+                    },
+                    "request": {
+                        "returnLogEntry": True,
+                        "internalExperimentFlags": [],
+                        "eats": self.EATS,
+                        "sessionInfo": {"token": session_token},
+                        "consistencyTokenJars": [],
+                    },
+                    "user": {
+                        "onBehalfOfUser": active_channel.delegated_session_id,
+                        "delegationContext": {
+                            "externalChannelId": active_channel.id,
+                            "roleType": {"channelRoleType": active_channel.role},
+                        },
+                        "serializedDelegationContext": "",
+                    },
+                    "clickTracking": {"visualElement": {"veType": 31_402}},
+                    "clientScreenNonce": self.CLIENT_SCREEN_NONCE,
+                },
+                "videoId": video_id,
+            }
+            return url, headers, payload
+
+        response = self._post_studio_with_token_retry(
+            channel_info, build_request, params={"alt": "json"}, post_fn=post_with_stop
         )
         logger.info(f"Delete video {video_id} response: {response.status_code}")
         if response.status_code != 200:

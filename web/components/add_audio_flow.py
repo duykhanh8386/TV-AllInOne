@@ -559,14 +559,14 @@ def create_add_audio_flow_page():
         page_client = None
     ui_lifecycle = {"available": page_client is not None}
     paths_state = {"video_folder": "", "music_folder": "", "output_folder": ""}
-    options_state = {"loop_transition": True, "match_music_by_name": True, "audio_language": "en"}
+    options_state = {"loop_transition": True, "match_music_by_name": True, "channel_logo_enabled": True, "audio_language": "en"}
     selected_channel = {"id": None}
     channels = get_channels_info()
     videos_state = {"items": []}
     saved_status_map = {}
     video_list_container = None
     suppress_autosave = {"value": False}
-    ui_refs = {"match_switch": None, "transition_switch": None, "lang_input": None, "process_btn": None, "clear_btn": None, "refresh_channel_display": None, "refresh_overlay": None, "stop_btn": None}
+    ui_refs = {"match_switch": None, "transition_switch": None, "logo_switch": None, "lang_input": None, "process_btn": None, "clear_btn": None, "refresh_channel_display": None, "refresh_overlay": None, "stop_btn": None}
     folder_selectors = {}
     progress_refs = {}
     processing = {"value": False}
@@ -641,7 +641,7 @@ def create_add_audio_flow_page():
                     entry[field] = it.get(field, "")
                 statuses[it["name"]] = entry
             _replace_status_snapshot(saved_status_map, statuses)
-            return state_manager.save_state("add_audio_flow", {"video_folder": paths_state["video_folder"], "music_folder": paths_state["music_folder"], "output_folder": paths_state["output_folder"], "match_music_by_name": options_state["match_music_by_name"], "loop_transition": options_state["loop_transition"], "audio_language": options_state["audio_language"], "selected_channel": selected_channel["id"], "statuses": statuses})
+            return state_manager.save_state("add_audio_flow", {"video_folder": paths_state["video_folder"], "music_folder": paths_state["music_folder"], "output_folder": paths_state["output_folder"], "match_music_by_name": options_state["match_music_by_name"], "loop_transition": options_state["loop_transition"], "channel_logo_enabled": options_state["channel_logo_enabled"], "audio_language": options_state["audio_language"], "selected_channel": selected_channel["id"], "statuses": statuses})
         except Exception as e:
             logger.error(f"Failed to save add_audio_flow state: {e}")
             return False
@@ -655,6 +655,7 @@ def create_add_audio_flow_page():
             paths_state["output_folder"] = state.get("output_folder", "")
             options_state["match_music_by_name"] = bool(state.get("match_music_by_name", True))
             options_state["loop_transition"] = bool(state.get("loop_transition", True))
+            options_state["channel_logo_enabled"] = bool(state.get("channel_logo_enabled", True))
             options_state["audio_language"] = state.get("audio_language", "en")
             selected_channel["id"] = state.get("selected_channel")
             _replace_status_snapshot(saved_status_map, state.get("statuses", {}))
@@ -668,6 +669,8 @@ def create_add_audio_flow_page():
                         ui_refs["match_switch"].value = options_state["match_music_by_name"]
                     if ui_refs["transition_switch"]:
                         ui_refs["transition_switch"].value = options_state["loop_transition"]
+                    if ui_refs.get("logo_switch"):
+                        ui_refs["logo_switch"].value = options_state["channel_logo_enabled"]
                     if ui_refs["lang_input"]:
                         ui_refs["lang_input"].value = options_state["audio_language"]
                     if selected_channel["id"] and ui_refs["refresh_channel_display"]:
@@ -905,7 +908,8 @@ def create_add_audio_flow_page():
             run_context.register_cleanup_path(audio_out)
             run_context.register_cleanup_path(video_out)
 
-        overlay_png = run_config["overlay_png"]
+        logo_enabled = bool(run_config.get("channel_logo_enabled", True))
+        overlay_png = run_config["overlay_png"] if logo_enabled else ""
 
         dur = await asyncio.to_thread(
             build_intermittent_audio,
@@ -922,7 +926,7 @@ def create_add_audio_flow_page():
             duration=dur,
             overlay_png=overlay_png or None,
             loop_transition=run_config["loop_transition"],
-            **({"channel_name": run_config["channel_name"]} if run_config.get("channel_name") else {}),
+            **({"channel_name": run_config["channel_name"]} if logo_enabled and run_config.get("channel_name") else {}),
         )
         if run_context is not None:
             run_context.keep_path(audio_out)
@@ -1601,14 +1605,16 @@ def create_add_audio_flow_page():
             safe_notify(str(exc), type="warning")
             return
 
+        logo_enabled = bool(options_state["channel_logo_enabled"])
         run_config = {
             "channel_id": selected_channel["id"],
-            "channel_name": (channel_snapshot.name or "").strip(),
+            "channel_name": (channel_snapshot.name or "").strip() if logo_enabled else "",
             "match_music_by_name": bool(options_state["match_music_by_name"]),
             "loop_transition": bool(options_state["loop_transition"]),
+            "channel_logo_enabled": logo_enabled,
             "music_plan": music_plan,
             "audio_languages": audio_languages,
-            "overlay_png": channel_snapshot.overlay_png or "",
+            "overlay_png": (channel_snapshot.overlay_png or "") if logo_enabled else "",
         }
 
         if not _FLOW_RUN_GUARD.acquire(blocking=False):
@@ -1712,6 +1718,7 @@ def create_add_audio_flow_page():
             paths_state["output_folder"] = ""
             options_state["match_music_by_name"] = True
             options_state["loop_transition"] = True
+            options_state["channel_logo_enabled"] = True
             videos_state["items"] = []
             saved_status_map.clear()
             for render in folder_selectors.values():
@@ -1720,6 +1727,10 @@ def create_add_audio_flow_page():
                 ui_refs["match_switch"].value = True
             if ui_refs["transition_switch"]:
                 ui_refs["transition_switch"].value = True
+            if ui_refs.get("logo_switch"):
+                ui_refs["logo_switch"].value = True
+            if ui_refs.get("refresh_overlay"):
+                ui_refs["refresh_overlay"]()
             refresh_video_list()
             ui.notify("Đã xóa tất cả input", type="info")
         finally:
@@ -1844,6 +1855,26 @@ def create_add_audio_flow_page():
                 channel_store.set_overlay_png(cid, "")
                 refresh_overlay_display()
                 return None
+        def on_logo_change(e):
+            if configuration_change_blocked():
+                safe_element_call(
+                    ui_refs.get("logo_switch"),
+                    "set_value",
+                    options_state["channel_logo_enabled"],
+                )
+                return
+            options_state["channel_logo_enabled"] = bool(e.value)
+            save_state()
+            refresh_overlay_display()
+
+        ui_refs["logo_switch"] = ui.switch(
+            "Chèn logo / tên kênh lên video",
+            value=options_state["channel_logo_enabled"],
+            on_change=on_logo_change,
+        ).tooltip(
+            "Bật: chèn ảnh PNG của kênh (hoặc chữ tên kênh lượn sóng đổi góc mỗi 10 phút nếu chưa gán PNG). "
+            "Tắt: xuất video không chèn logo hay tên kênh."
+        )
         overlay_row = ui.row().classes("items-center gap-2 mt-1 w-full flex-nowrap")
         def refresh_overlay_display():
             overlay_row.clear()
@@ -1851,6 +1882,15 @@ def create_add_audio_flow_page():
                 cid = selected_channel["id"]
                 if not cid:
                     ui.label("Chọn kênh để gán ảnh tên kênh (overlay phủ toàn khung)").classes("text-label-m text-faint italic")
+                    return
+                if not options_state["channel_logo_enabled"]:
+                    ui.icon("visibility_off").classes("text-muted shrink-0")
+                    ui.label("Ảnh tên kênh:").classes("text-label-m text-subtitle shrink-0")
+                    ui.label("Đã tắt chèn logo / tên kênh").classes(
+                        "text-label-m font-medium text-muted truncate max-w-[240px]"
+                    ).tooltip(
+                        "Đang tắt chèn logo PNG và chữ tên kênh lượn sóng khi xuất video."
+                    )
                     return
                 ch = get_channels_info(cid)
                 png = (ch.overlay_png if ch else "") or ""

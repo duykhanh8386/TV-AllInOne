@@ -7,13 +7,18 @@ analytics page, and captures the fresh tokens from the performance log.
 """
 
 import json
+import time
 from urllib.parse import urlparse
 
 from loguru import logger
 
 from src.channel_store import channel_store
 from src.cookie_utils import inject_cookies_via_cdp, normalize_cookies_for_storage
-from src.utils import create_driver, get_request_payload_from_performance_log
+from src.utils import (
+    create_driver,
+    extract_session_token_from_studio_context,
+    get_request_payload_from_performance_log,
+)
 from src.task_runtime import unregister_driver
 from src.youtube_auth import generate_sapisidhash
 
@@ -66,6 +71,10 @@ def refresh_challenge_and_botguard(
             raise RuntimeError("Phiên Studio đang ở kênh khác; hãy đăng nhập và chọn đúng kênh.")
         cookies = normalize_cookies_for_storage(driver.get_cookies())
         role = (delegation.get("roleType") or {}).get("channelRoleType") or rec.get("role", "")
+        session_token = extract_session_token_from_studio_context(
+            studio_context, expected_channel_id=channel_id
+        )
+        session_token_updated_at = int(time.time()) if session_token else 0
 
         channel_store.upsert_channel(
             {
@@ -81,6 +90,8 @@ def refresh_challenge_and_botguard(
                 "botguardResponse": botguardResponse,
                 "cookies": cookies,
                 "studio_context": studio_context,
+                "session_token": session_token,
+                "session_token_updated_at": session_token_updated_at,
             }
         )
         logger.info(f"Refreshed challenge/botguard for {channel_id}")

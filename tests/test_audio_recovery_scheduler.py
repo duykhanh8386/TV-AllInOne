@@ -128,41 +128,34 @@ class AudioRecoverySchedulerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(task, timeout=1)
         self.assertEqual(calls, {"a": 1, "b": 1})
 
-    async def test_repeat_uses_fresh_registration_and_deactivation_stops_it(self):
+    async def test_single_pass_runs_each_channel_once_without_repeating(self):
         self.add_channels("a")
         calls = 0
 
         async def process(_index, channel, entries, **_kwargs):
             nonlocal calls
             calls += 1
-            if calls == 1:
-                self.state["entries"][channel] = {"new-video": {"languages": ["fr"]}}
-            else:
-                self.assertEqual(entries, {"new-video": {"languages": ["fr"]}})
-                self.state["disabled_channel_ids"] = [channel]
+            self.assertEqual(entries, {"a-video": {"languages": ["en"]}})
             self.results[channel] = {"scan_performed": True}
 
         await asyncio.wait_for(self.schedule(process), timeout=1)
-        self.assertEqual(calls, 2)
-        self.assertEqual(self.saved.call_count, 2)
+        self.assertEqual(calls, 1)
+        self.assertEqual(self.saved.call_count, 1)
 
-    async def test_failed_or_blocked_pass_yields_before_retry(self):
+    async def test_failed_or_blocked_pass_does_not_retry_in_same_round(self):
         self.add_channels("a")
         for report in ({"errors": 1, "scan_performed": True}, {"scan_performed": False}):
             with self.subTest(report=report):
                 self.stop.clear()
-                calls = []
+                calls = 0
 
                 async def process(_index, channel, _entries, **_kwargs):
-                    calls.append(time.monotonic())
+                    nonlocal calls
+                    calls += 1
                     self.results[channel] = report
-                    if len(calls) == 2:
-                        self.stop.set()
 
-                with patch("src.audio_recovery.MONITOR_IDLE_POLL_SECONDS", 0.03):
-                    await asyncio.wait_for(self.schedule(process), timeout=1)
-                self.assertEqual(len(calls), 2)
-                self.assertGreaterEqual(calls[1] - calls[0], 0.025)
+                await asyncio.wait_for(self.schedule(process), timeout=1)
+                self.assertEqual(calls, 1)
 
     async def test_stop_drains_current_pass_without_starting_queued_channels(self):
         self.add_channels("a", "b", "c", "d")
