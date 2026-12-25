@@ -41,16 +41,11 @@ def normalize_cookies_for_storage(selenium_cookies: list) -> list:
     return result
 
 
-def _is_google_or_youtube_cookie_domain(domain: str) -> bool:
+def _is_youtube_cookie_domain(domain: str) -> bool:
     clean = str(domain or "").strip().lstrip(".").casefold()
     if not clean:
         return True
-    return (
-        clean == "youtube.com"
-        or clean.endswith(".youtube.com")
-        or clean == "google.com"
-        or clean.endswith(".google.com")
-    )
+    return clean == "youtube.com" or clean.endswith(".youtube.com")
 
 
 def _normalize_cookie_entry(cookie: dict) -> dict | None:
@@ -98,13 +93,13 @@ def _cookie_storage_key(cookie: dict) -> tuple[str, str, str]:
 
 
 def merge_cookies_for_storage(existing_cookies: list, fresh_cookies: list) -> list:
-    """Merge rotated Google/YouTube cookies onto existing stored cookies."""
+    """Merge rotated YouTube cookies onto existing stored cookies, stripping non-YouTube domains."""
     merged: list[dict] = []
     index_by_key: dict[tuple[str, str, str], int] = {}
 
     for raw in existing_cookies or []:
         norm = _normalize_cookie_entry(raw)
-        if norm is None or not _is_google_or_youtube_cookie_domain(norm.get("domain", "")):
+        if norm is None or not _is_youtube_cookie_domain(norm.get("domain", "")):
             continue
         key = _cookie_storage_key(norm)
         if key in index_by_key:
@@ -115,7 +110,7 @@ def merge_cookies_for_storage(existing_cookies: list, fresh_cookies: list) -> li
 
     for raw in fresh_cookies or []:
         norm = _normalize_cookie_entry(raw)
-        if norm is None or not _is_google_or_youtube_cookie_domain(norm.get("domain", "")):
+        if norm is None or not _is_youtube_cookie_domain(norm.get("domain", "")):
             continue
         key = _cookie_storage_key(norm)
         if key in index_by_key:
@@ -128,32 +123,43 @@ def merge_cookies_for_storage(existing_cookies: list, fresh_cookies: list) -> li
 
 
 def capture_driver_cookies_for_storage(driver, existing_cookies: list | None = None) -> list:
-    """Capture all Google/YouTube cookies from Chrome (CDP preferred) and merge with existing."""
+    """Capture YouTube-scoped cookies from Chrome via get_cookies() and merge with existing."""
     raw_fresh: list = []
-    execute_cdp = getattr(driver, "execute_cdp_cmd", None)
-    if callable(execute_cdp):
-        try:
-            cdp = execute_cdp("Network.getAllCookies", {})
-            if isinstance(cdp, dict) and isinstance(cdp.get("cookies"), list) and cdp["cookies"]:
-                raw_fresh = cdp["cookies"]
-        except Exception as exc:
-            logger.debug("Network.getAllCookies unavailable, falling back to get_cookies: {}", exc)
-    if not raw_fresh:
-        get_cookies = getattr(driver, "get_cookies", None)
-        if callable(get_cookies):
-            raw_fresh = get_cookies() or []
+    get_cookies = getattr(driver, "get_cookies", None)
+    if callable(get_cookies):
+        raw_fresh = get_cookies() or []
     return merge_cookies_for_storage(existing_cookies or [], raw_fresh)
 
 
+def youtube_cookie_header_string(cookies: list | None) -> str:
+    """Build a deduplicated Cookie header using only YouTube-scoped cookies."""
+    selected: dict[str, tuple[int, str]] = {}
+    for cookie in cookies or ():
+        if not isinstance(cookie, dict):
+            continue
+        domain = str(cookie.get("domain") or "").strip().lstrip(".").casefold()
+        if not _is_youtube_cookie_domain(domain):
+            continue
+        name = str(cookie.get("name") or "").strip()
+        value = cookie.get("value")
+        if not name or value is None:
+            continue
+        priority = 2 if domain == "studio.youtube.com" else (1 if domain == "youtube.com" or domain.endswith(".youtube.com") else 1)
+        prev = selected.get(name)
+        if prev is None or priority >= prev[0]:
+            selected[name] = (priority, str(value))
+    return "; ".join(f"{name}={value}" for name, (_prio, value) in selected.items())
+
+
 def merge_requests_response_cookies(existing_cookies: list, response) -> list | None:
-    """Return merged cookie list if a requests response rotated any Google/YouTube cookies."""
+    """Return merged cookie list if a requests response rotated any YouTube cookies."""
     jar = getattr(response, "cookies", None)
     if not isinstance(jar, requests.cookies.RequestsCookieJar) or len(jar) == 0:
         return None
     fresh: list[dict] = []
     for c in jar:
         domain = str(getattr(c, "domain", "") or "")
-        if not _is_google_or_youtube_cookie_domain(domain):
+        if not _is_youtube_cookie_domain(domain):
             continue
         entry = {
             "name": str(getattr(c, "name", "") or ""),
@@ -201,12 +207,9 @@ def inject_cookies_via_cdp(driver, cookies: list) -> int:
         attempted += 1
 
         domain = cookie.get("domain") or ".youtube.com"
-        if "youtube" in domain.lower():
-            req_url = "https://studio.youtube.com"
-        elif "google" in domain.lower():
-            req_url = "https://www.google.com"
-        else:
-            req_url = "https://studio.youtube.com"
+        if not _is_youtube_cookie_domain(domain):
+            continue
+        req_url = "https://studio.youtube.com"
 
         cdp_params = {
             "name": name,

@@ -25,7 +25,11 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from src.channel_store import channel_store
-from src.cookie_utils import capture_driver_cookies_for_storage, normalize_cookies_for_storage
+from src.cookie_utils import (
+    capture_driver_cookies_for_storage,
+    normalize_cookies_for_storage,
+    youtube_cookie_header_string,
+)
 from src.module.base import IModule
 from src.utils import (
     create_driver,
@@ -1707,11 +1711,14 @@ class ChannelFetcher:
         cookies = capture_driver_cookies_for_storage(self.driver)
         sapisidhash = generate_sapisidhash(cookies)
         url = f"https://studio.youtube.com/channel/{id}"
-        cookie_string = "; ".join(
-            [f"{cookie['name']}={cookie['value']}" for cookie in cookies]
+        cookie_string = youtube_cookie_header_string(cookies)
+        captured_ua = (
+            (studio_context.get("client") or {}).get("userAgent")
+            if isinstance(studio_context, dict)
+            else ""
         )
         header = {
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "User-Agent": captured_ua or "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Cookie": cookie_string,
         }
         self._checkpoint()

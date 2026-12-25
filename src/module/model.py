@@ -44,12 +44,27 @@ class ChannelInfo:
     session_token_updated_at: int = 0
 
     def cookie_string(self) -> str:
-        """Return cookies formatted as a single header string."""
-        return "; ".join(f"{c['name']}={c['value']}" for c in self.cookies)
+        """Return deduplicated YouTube-scoped cookies formatted as a single header string."""
+        return "; ".join(f"{k}={v}" for k, v in self.cookie_dict().items())
 
     def cookie_dict(self) -> dict:
-        """Return cookies as a name→value dict."""
-        return {c["name"]: c["value"] for c in self.cookies}
+        """Return deduplicated YouTube-scoped cookies as a name→value dict."""
+        selected: dict[str, tuple[int, str]] = {}
+        for c in self.cookies or ():
+            if not isinstance(c, dict):
+                continue
+            domain = str(c.get("domain") or "").strip().lstrip(".").casefold()
+            if domain and domain != "youtube.com" and not domain.endswith(".youtube.com"):
+                continue
+            name = str(c.get("name") or "").strip()
+            value = c.get("value")
+            if not name or value is None:
+                continue
+            priority = 2 if domain == "studio.youtube.com" else 1
+            prev = selected.get(name)
+            if prev is None or priority >= prev[0]:
+                selected[name] = (priority, str(value))
+        return {k: v for k, (_prio, v) in selected.items()}
 
 
 @dataclass

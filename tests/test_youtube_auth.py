@@ -792,27 +792,66 @@ class SessionTokenPersistenceAndReuseTests(unittest.TestCase):
 
 
 class CookiePersistenceHardeningTests(unittest.TestCase):
-    def test_merge_cookies_updates_rotated_values_and_preserves_google_cookies(self):
-        from src.cookie_utils import merge_cookies_for_storage
+    def test_merge_cookies_updates_rotated_values_and_strips_google_domain_collisions(self):
+        from src.cookie_utils import merge_cookies_for_storage, youtube_cookie_header_string
+        from src.module.model import ChannelInfo
 
         existing = [
-            {"name": "SAPISID", "value": "sap-1", "domain": ".youtube.com", "path": "/"},
-            {"name": "__Secure-1PSIDTS", "value": "old-ts", "domain": ".youtube.com", "path": "/"},
+            {"name": "SAPISID", "value": "google-sap", "domain": ".google.com", "path": "/"},
+            {"name": "SID", "value": "google-sid", "domain": ".google.com", "path": "/"},
             {"name": "LSID", "value": "google-lsid", "domain": "accounts.google.com", "path": "/"},
+            {"name": "SAPISID", "value": "yt-sap", "domain": ".youtube.com", "path": "/"},
+            {"name": "SID", "value": "yt-sid", "domain": ".youtube.com", "path": "/"},
+            {"name": "__Secure-1PSIDTS", "value": "old-ts", "domain": ".youtube.com", "path": "/"},
         ]
         fresh = [
             {"name": "__Secure-1PSIDTS", "value": "new-ts", "domain": ".youtube.com", "path": "/", "expires": 1999999999},
             {"name": "SIDCC", "value": "new-sidcc", "domain": ".google.com", "path": "/"},
+            {"name": "SIDCC", "value": "yt-sidcc", "domain": ".youtube.com", "path": "/"},
             {"name": "OTHER", "value": "ignored", "domain": ".example.com", "path": "/"},
         ]
         merged = merge_cookies_for_storage(existing, fresh)
+        self.assertTrue(all(
+            str(c.get("domain") or "").lstrip(".").endswith("youtube.com")
+            for c in merged
+        ))
         by_name = {c["name"]: c for c in merged}
-        self.assertEqual(by_name["SAPISID"]["value"], "sap-1")
+        self.assertEqual(by_name["SAPISID"]["value"], "yt-sap")
+        self.assertEqual(by_name["SID"]["value"], "yt-sid")
         self.assertEqual(by_name["__Secure-1PSIDTS"]["value"], "new-ts")
         self.assertEqual(by_name["__Secure-1PSIDTS"]["expirationDate"], 1999999999.0)
-        self.assertEqual(by_name["LSID"]["value"], "google-lsid")
-        self.assertEqual(by_name["SIDCC"]["value"], "new-sidcc")
+        self.assertEqual(by_name["SIDCC"]["value"], "yt-sidcc")
+        self.assertNotIn("LSID", by_name)
         self.assertNotIn("OTHER", by_name)
+
+        # Verify SAPISIDHASH never picks .google.com SAPISID
+        mixed = [
+            {"name": "SAPISID", "value": "google-sap", "domain": ".google.com"},
+            {"name": "SAPISID", "value": "yt-sap", "domain": ".youtube.com"},
+        ]
+        self.assertEqual(
+            generate_sapisidhash(mixed, timestamp=123),
+            generate_sapisidhash([{"name": "SAPISID", "value": "yt-sap", "domain": ".youtube.com"}], timestamp=123),
+        )
+        with self.assertRaises(MissingSapisidCookieError):
+            generate_sapisidhash([{"name": "SAPISID", "value": "google-sap", "domain": ".google.com"}])
+
+        header = youtube_cookie_header_string(existing + fresh)
+        self.assertIn("SID=yt-sid", header)
+        self.assertIn("SAPISID=yt-sap", header)
+        self.assertNotIn("google-sid", header)
+        self.assertNotIn("google-sap", header)
+        self.assertNotIn("LSID=", header)
+
+        ch = ChannelInfo(
+            id="UC_TEST", name="T", sapisidhash="", delegated_session_id="",
+            role="", challenge="", botguardResponse="", img_src="",
+            cookies=existing + fresh,
+        )
+        ch_header = ch.cookie_string()
+        self.assertIn("SID=yt-sid", ch_header)
+        self.assertNotIn("google-sid", ch_header)
+        self.assertNotIn("google-sap", ch_header)
 
     def test_update_channel_cookies_preserves_session_token_and_metadata(self):
         import tempfile
@@ -920,7 +959,8 @@ class CookiePersistenceHardeningTests(unittest.TestCase):
                     "name": "Browser Persist",
                     "cookies": [
                         {"name": "SAPISID", "value": "sap-1", "domain": ".youtube.com", "path": "/"},
-                        {"name": "LSID", "value": "keep-lsid", "domain": "accounts.google.com", "path": "/"},
+                        {"name": "LOGIN_INFO", "value": "keep-login-info", "domain": ".youtube.com", "path": "/"},
+                        {"name": "LSID", "value": "stale-google-lsid", "domain": "accounts.google.com", "path": "/"},
                     ],
                 })
                 logged_out_driver = Mock(current_url="https://accounts.google.com/signin")
@@ -928,12 +968,11 @@ class CookiePersistenceHardeningTests(unittest.TestCase):
                     self.assertFalse(persist_studio_browser_auth(logged_out_driver, channel_id))
 
                 studio_driver = Mock(current_url="https://studio.youtube.com/video/abc12345678/edit")
-                studio_driver.execute_cdp_cmd.return_value = {
-                    "cookies": [
-                        {"name": "SAPISID", "value": "sap-1", "domain": ".youtube.com", "path": "/"},
-                        {"name": "__Secure-1PSIDTS", "value": "cdp-rotated", "domain": ".youtube.com", "path": "/", "expires": 1999999999},
-                    ]
-                }
+                studio_driver.get_cookies.return_value = [
+                    {"name": "SAPISID", "value": "sap-1", "domain": ".youtube.com", "path": "/"},
+                    {"name": "SAPISID", "value": "google-sap", "domain": ".google.com", "path": "/"},
+                    {"name": "__Secure-1PSIDTS", "value": "yt-rotated", "domain": ".youtube.com", "path": "/", "expiry": 1999999999},
+                ]
                 studio_driver.get_log.return_value = []
                 with patch("src.channel_store.channel_store", store), \
                         patch("src.publishing_browser.get_channels_info", return_value=SimpleNamespace(
@@ -947,13 +986,87 @@ class CookiePersistenceHardeningTests(unittest.TestCase):
                         live_session_token="live-studio-token",
                     )
                 self.assertTrue(ok)
+                studio_driver.execute_cdp_cmd.assert_not_called()
                 stored = store.get_channel(channel_id)
                 by_name = {c["name"]: c["value"] for c in stored["cookies"]}
-                self.assertEqual(by_name["__Secure-1PSIDTS"], "cdp-rotated")
-                self.assertEqual(by_name["LSID"], "keep-lsid")
+                self.assertEqual(by_name["SAPISID"], "sap-1")
+                self.assertEqual(by_name["__Secure-1PSIDTS"], "yt-rotated")
+                self.assertEqual(by_name["LOGIN_INFO"], "keep-login-info")
+                self.assertNotIn("LSID", by_name)
                 self.assertEqual(stored["session_token"], "live-studio-token")
             finally:
                 store.conn.close()
+
+    def test_channel_scanner_strips_google_cookies_before_studio_channel_http_check(self):
+        from src.channel_scanner import ChannelFetcher
+
+        class Driver:
+            current_url = "https://studio.youtube.com/channel/UC123"
+
+            def find_element(self, *_args):
+                return SimpleNamespace(
+                    get_attribute=lambda attr: {
+                        "src": "https://example.com/avatar.png",
+                        "alt": "First Channel",
+                    }.get(attr)
+                )
+
+            def get_cookies(self):
+                return [
+                    {"name": "SID", "value": "google-sid", "domain": ".google.com", "path": "/"},
+                    {"name": "SAPISID", "value": "google-sap", "domain": ".google.com", "path": "/"},
+                    {"name": "SID", "value": "yt-sid", "domain": ".youtube.com", "path": "/"},
+                    {"name": "SAPISID", "value": "yt-sap", "domain": ".youtube.com", "path": "/"},
+                ]
+
+            def get(self, url):
+                self.current_url = url
+
+            def get_log(self, _name):
+                return []
+
+        class ImmediateWait:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def until(self, _condition):
+                return True
+
+        captured_headers = {}
+
+        def fake_get(_url, headers=None, **_kwargs):
+            captured_headers.update(headers or {})
+            return SimpleNamespace(
+                url="https://studio.youtube.com/channel/UC123",
+                text='"datasyncId":"123||456","channelRoleType":"CREATOR_CHANNEL_ROLE_TYPE_OWNER"',
+                raise_for_status=lambda: None,
+            )
+
+        fetcher = ChannelFetcher()
+        fetcher.driver = Driver()
+        fetcher._owner_email = "user@example.com"
+        with (
+            patch("src.channel_scanner.WebDriverWait", ImmediateWait),
+            patch(
+                "src.channel_scanner.get_request_payload_from_performance_log",
+                return_value='{"challenge":"a","botguardResponse":"b","context":{"client":{"userAgent":"UA-Test"}}}',
+            ),
+            patch("src.channel_scanner.requests.get", side_effect=fake_get),
+            patch("src.channel_scanner.channel_store.upsert_channel") as upsert,
+        ):
+            fetcher._get_channel_info()
+
+        cookie_header = captured_headers.get("Cookie", "")
+        self.assertIn("SID=yt-sid", cookie_header)
+        self.assertIn("SAPISID=yt-sap", cookie_header)
+        self.assertNotIn("google-sid", cookie_header)
+        self.assertNotIn("google-sap", cookie_header)
+        self.assertEqual(captured_headers.get("User-Agent"), "UA-Test")
+        saved = upsert.call_args.args[0]
+        self.assertTrue(all(
+            str(c.get("domain") or "").lstrip(".").endswith("youtube.com")
+            for c in saved["cookies"]
+        ))
 
 
 if __name__ == "__main__":

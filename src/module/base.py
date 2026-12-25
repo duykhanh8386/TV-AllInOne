@@ -15,7 +15,7 @@ from src.youtube_auth import (
     sapisid_cookie_fingerprint,
     studio_authorization_header,
 )
-from src.cookie_utils import merge_requests_response_cookies
+from src.cookie_utils import merge_requests_response_cookies, youtube_cookie_header_string
 from src.video_publishing import copyright_check_status, restriction_details
 
 
@@ -502,7 +502,11 @@ class IModule(ABC):
         channel_info = get_channels_info(channel_id)
 
         def build_request(active_channel, session_token: str):
-            cookie_string = "; ".join([f"{cookie['name']}={cookie['value']}" for cookie in active_channel.cookies])
+            cookie_string = (
+                active_channel.cookie_string()
+                if callable(getattr(active_channel, "cookie_string", None))
+                else youtube_cookie_header_string(active_channel.cookies)
+            )
             payload = {"filter": {"and": {"operands": [{"channelIdIs": {"value": active_channel.id}},
     {"and": {"operands": [{"or": {"operands": [{"and": {"operands": [{"privacyIs": {"value": video_type.value}},
     {"not": {"operand": {"isDraft": {}}}},
@@ -543,7 +547,11 @@ class IModule(ABC):
     def _build_get_creator_videos_request(self, video_ids: list[str], channel_id: str, *, critical_read: bool=False, fail_on_error: bool=True, channel_info=None, session_token: str | None=None):
         if channel_info is None:
             channel_info = get_channels_info(channel_id)
-        cookie_string = "; ".join([f"{cookie['name']}={cookie['value']}" for cookie in channel_info.cookies])
+        cookie_string = (
+            channel_info.cookie_string()
+            if callable(getattr(channel_info, "cookie_string", None))
+            else youtube_cookie_header_string(channel_info.cookies)
+        )
         if session_token is None:
             session_token = self._get_session_token(channel_info)
         url = "https://studio.youtube.com/youtubei/v1/creator/get_creator_videos?alt=json"
