@@ -918,6 +918,8 @@ def create_driver(enable_performance_log: bool = False, *, start_offscreen: bool
     options.add_argument("--log-level=3")
     options.add_argument("--disable-gpu")
     options.add_argument("--disable-notifications")
+    options.add_argument("--lang=en-US")
+    options.add_experimental_option("prefs", {"intl.accept_languages": "en-US,en"})
     if user_data_dir is not None:
         profile_dir = Path(user_data_dir).resolve()
         profile_dir.mkdir(parents=True, exist_ok=True)

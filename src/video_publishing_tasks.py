@@ -32,7 +32,7 @@ from src.video_publishing import (
     COPYRIGHT_LABELS, PUBLISHING_SCAN_SCHEMA_VERSION, REFERENCE_SELECTION_VERSION, copyright_category, copyright_unrecognized, first_song,
     VIDEO_SCOPE_LABELS, VIDEO_TYPE_LABELS, has_schedule_info, plan_daily, positive_seconds,
     publishing_row_disabled_reason, publishing_row_matches, publishing_row_selectable,
-    publishing_video_type, schedule_timestamp, studio_schedule_result, thumbnail_file_stem,
+    publishing_video_type, schedule_timestamp, strip_search_icons, studio_schedule_result, thumbnail_file_stem,
 )
 from src.video_scan_dates import VIETNAM_TIMEZONE, _status_indicates_draft
 from src.video_title_matching import parse_manual_title_ids
@@ -109,11 +109,18 @@ class VideoPublishingController:
         # Credentials never belong in persistent state, even from an older file.
         self.settings.pop("cookie", None)
         self.settings.pop("session_text", None)
-        self.rows = saved.get("rows", [])
+        self.rows = copy.deepcopy(saved.get("rows", []))
         self.occupied = saved.get("occupied", {})
         self.schedule_issues = {}
         self._schedule_cache = {}
         for row in self.rows:
+            if not isinstance(row, dict):
+                continue
+            if row.get("status") not in {"successful", "scheduled"} and not row.get("metadata_copied") and not row.get("thumbnail_uploaded"):
+                raw_song = str(row.get("song") or "")
+                cleaned_song = strip_search_icons(raw_song)
+                if cleaned_song != raw_song:
+                    row["song"] = cleaned_song or first_song(row.get("old_title", ""), row.get("old_description", ""))
             if row.get("status") in {"processing", "waiting_session"}:
                 row.update(status="stopped", detail="Phiên trước bị ngắt; tiếp tục để đọc lại kết quả thực tế.")
             if not publishing_row_selectable(row):
@@ -342,7 +349,7 @@ class VideoPublishingController:
             row = next((item for item in self.rows if item["video_id"] == video_id), None)
             if not row or row["status"] in {"skipped", "successful", "scheduled"} or row.get("metadata_copied") or row.get("thumbnail_uploaded"):
                 raise ValueError("Chỉ sửa bài nhạc cho dòng chưa cập nhật lên YouTube.")
-            query = str(query or "").strip()
+            query = strip_search_icons(query)
             if not query:
                 raise ValueError("Tên bài nhạc tìm kiếm không được để trống.")
             if query != row["song"]:

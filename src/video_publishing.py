@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from collections import defaultdict
 from datetime import datetime, time, timedelta
 
@@ -149,17 +150,64 @@ def thumbnail_file_stem(title, video_id):
 
 
 _SOURCE_ID_SUFFIX = re.compile(r"\[([A-Za-z0-9_-]{11})\]\s*(?:\.(?:mp4|m4v|mkv|mov|webm|mp3|wav|m4a|flac|aac|ogg|opus))?\s*$", re.I)
+_KEYCAP_EMOJI_RE = re.compile(r"[0-9#*]\ufe0f?\u20e3")
+_TAG_SEQUENCE_RE = re.compile(r"[\U0001f3f3\U0001f3f4]\ufe0f?[\U000e0020-\U000e007f]+")
+_ZERO_WIDTH_CHARS = frozenset((0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF))
+
+
+def strip_search_icons(text: str) -> str:
+    """Strip emojis/icons/pictographs while preserving all letters, marks, digits, and word punctuation."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    raw = _KEYCAP_EMOJI_RE.sub(" ", raw)
+    raw = _TAG_SEQUENCE_RE.sub(" ", raw)
+    out: list[str] = []
+    for ch in raw:
+        cp = ord(ch)
+        if (
+            cp in _ZERO_WIDTH_CHARS
+            or 0xFE00 <= cp <= 0xFE0F
+            or 0xE0100 <= cp <= 0xE01EF
+            or 0xE0020 <= cp <= 0xE007F
+            or 0x1F3FB <= cp <= 0x1F3FF
+        ):
+            continue
+        cat = unicodedata.category(ch)
+        if (
+            cat in {"So", "Me", "Cc", "Cs"}
+            or 0x2190 <= cp <= 0x21FF
+            or 0x2300 <= cp <= 0x23FF
+            or 0x2460 <= cp <= 0x24FF
+            or 0x25A0 <= cp <= 0x27BF
+            or 0x27F0 <= cp <= 0x27FF
+            or 0x2900 <= cp <= 0x297F
+            or 0x2B00 <= cp <= 0x2BFF
+            or 0xE000 <= cp <= 0xF8FF
+            or 0xF0000 <= cp <= 0x10FFFF
+        ):
+            out.append(" ")
+            continue
+        out.append(ch)
+    return re.sub(r"\s+", " ", "".join(out)).strip()
 
 
 def reference_video_id(title: str) -> str:
     """Recognize a downloader's [YouTube ID] suffix, with or without .mp4/.mp3."""
-    match = _SOURCE_ID_SUFFIX.search(str(title or "").strip())
+    raw = str(title or "").strip()
+    match = _SOURCE_ID_SUFFIX.search(raw)
+    if not match:
+        match = _SOURCE_ID_SUFFIX.search(strip_search_icons(raw))
     return match[1] if match else ""
 
 
 def reference_search_query(query: str) -> str:
-    text = _SOURCE_ID_SUFFIX.sub("", str(query or "").strip()).strip()
-    return re.sub(r"\.(?:mp4|m4v|mkv|mov|webm|mp3|wav|m4a|flac|aac|ogg|opus)\s*$", "", text, flags=re.I).strip()
+    raw = str(query or "").strip()
+    text = _SOURCE_ID_SUFFIX.sub("", raw).strip()
+    text = strip_search_icons(text)
+    text = _SOURCE_ID_SUFFIX.sub("", text).strip()
+    text = re.sub(r"\.(?:mp4|m4v|mkv|mov|webm|mp3|wav|m4a|flac|aac|ogg|opus)\s*$", "", text, flags=re.I).strip()
+    return strip_search_icons(text)
 
 
 def positive_seconds(value) -> float | None:
@@ -305,17 +353,22 @@ def copyright_unrecognized(video) -> str:
 
 
 def first_song(title: str, description: str) -> str:
-    """Prefer the first timestamped track, preserving accents and song wording."""
+    """Prefer the first timestamped track, preserving accents and song wording without icons."""
     for line in str(description or "").splitlines():
-        match = re.match(r"^\s*(?:[\[\(]?\d{1,2}:\d{2}(?::\d{2})?[\]\)]?)\s*[-–—|.:]?\s*(.+?)\s*$", line)
+        clean_line = strip_search_icons(line)
+        if not clean_line:
+            continue
+        match = re.match(r"^\s*(?:\d{1,3}\s*[.)-]\s*)?(?:[\[\(]?\d{1,2}:\d{2}(?::\d{2})?[\]\)]?)\s*[-–—|.:]?\s*(.+?)\s*$", clean_line)
         if match:
-            song = match[1].strip()
+            song = re.sub(r"^[-–—|.:]+\s*", "", match[1]).strip()
             if song:
                 return song
-        match = re.match(r"^\s*(.+?)\s+\[?\(?\d{1,2}:\d{2}(?::\d{2})?\)?\]?\s*$", line)
+        match = re.match(r"^\s*(.+?)\s+\[?\(?\d{1,2}:\d{2}(?::\d{2})?\)?\]?\s*$", clean_line)
         if match:
-            return re.sub(r"^\s*\d+[.)-]\s*", "", match[1]).strip()
-    return str(title or "").strip()
+            song = re.sub(r"^\s*\d+[.)-]\s*", "", match[1]).rstrip(" -–—|.:").strip()
+            if song:
+                return song
+    return reference_search_query(title)
 
 
 def parse_chatgpt_cookies(text: str) -> list[dict]:

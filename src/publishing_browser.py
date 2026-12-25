@@ -26,7 +26,7 @@ from selenium.common.exceptions import (
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
-from src.cookie_utils import capture_driver_cookies_for_storage, inject_cookies_via_cdp
+from src.cookie_utils import capture_driver_cookies_for_storage, inject_cookies_via_cdp, studio_english_cookies
 from src.paths import get_data_dir
 from src.publishing_thumbnails import ThumbnailReadback
 from src.task_runtime import TaskStopped, check_stopped, run_owned_process, unregister_driver, wait_interruptibly
@@ -1195,7 +1195,7 @@ class StudioThumbnailBrowser:
             raise PublishingBrowserError("Chưa có phiên đăng nhập đúng kênh để chọn danh sách phát.")
         driver=_new_driver()
         try:
-            inject_cookies_via_cdp(driver,channel.cookies)
+            inject_cookies_via_cdp(driver, studio_english_cookies(channel.cookies))
             driver.get(f"https://studio.youtube.com/video/{video_id}/edit?hl=en")
             self._open_editor(driver,video_id)
             result = self._assign_playlist(driver,video_id)
@@ -1215,7 +1215,7 @@ class StudioThumbnailBrowser:
             return self.assign_first_playlist(channel_id,video_id) if ensure_playlist else None
         driver = _new_driver(network_events=True)
         try:
-            inject_cookies_via_cdp(driver, channel.cookies)
+            inject_cookies_via_cdp(driver, studio_english_cookies(channel.cookies))
             driver.get(f"https://studio.youtube.com/video/{video_id}/edit?hl=en")
             title = wait_for(lambda: driver.find_elements(By.CSS_SELECTOR, "ytcp-video-metadata-editor"),
                              timeout=90, message="Không mở được trang chỉnh sửa video trong Studio. Load lại phiên kênh.")

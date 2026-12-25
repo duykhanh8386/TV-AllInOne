@@ -13,7 +13,7 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
-from src.cookie_utils import inject_cookies_via_cdp
+from src.cookie_utils import inject_cookies_via_cdp, studio_english_cookies
 from src.module.video_publishing_module import VideoPublishingModule
 from src.publishing_browser import (
     PublishingBrowserError,
@@ -28,7 +28,10 @@ from src.utils import extract_session_token_from_studio_context, get_channels_in
 from src.video_scan_dates import VIETNAM_TIMEZONE
 
 _BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
-_DIGIT_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹−", "01234567890123456789-")
+_DIGIT_TRANS = str.maketrans(
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹๐๑๒๓๔๕๖๗๘๙−",
+    "012345678901234567890123456789-",
+)
 _ASCII_TO_ARABIC_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
 
 
@@ -211,6 +214,22 @@ class StudioPublishingEditor:
         self.controls = controls
 
     @staticmethod
+    def _prepare_studio_driver(driver, cookies):
+        driver.execute_cdp_cmd("Emulation.setTimezoneOverride", {"timezoneId": "Asia/Bangkok"})
+        try:
+            driver.execute_cdp_cmd("Emulation.setLocaleOverride", {"locale": "en-US"})
+        except Exception:
+            pass
+        inject_cookies_via_cdp(driver, studio_english_cookies(cookies))
+        try:
+            driver.execute_cdp_cmd(
+                "Network.setExtraHTTPHeaders",
+                {"headers": {"Accept-Language": "en-US,en;q=0.9"}},
+            )
+        except Exception:
+            pass
+
+    @staticmethod
     def _is_control_disabled(node):
         return (
             not node.is_enabled()
@@ -266,7 +285,8 @@ class StudioPublishingEditor:
             let model=scheduler?.model;
             if(!model && scheduler?.getAttribute('model'))try{model=JSON.parse(scheduler.getAttribute('model'))}catch{}
             const picker=scheduler?.querySelector('ytcp-datetime-picker');
-            const note=Array.from(picker?.querySelectorAll('.timezone-trigger [aria-label]')||[]).map(e=>e.getAttribute('aria-label')).join(' ');
+            const ariaNote=Array.from(picker?.querySelectorAll('.timezone-trigger [aria-label]')||[]).map(e=>e.getAttribute('aria-label')).join(' ');
+            const note=ariaNote || (picker?.querySelector('.timezone-trigger')?.textContent||'').trim();
             return {scheduled:select.getAttribute('second-container-style')==='selected',
               date:model?.date,seconds:model?.selectedTimeOfDayValue,timezoneIndex:model?.selectedTimezoneIndex,timezoneNote:note};
         """, select)
@@ -847,7 +867,7 @@ class StudioPublishingEditor:
             for box in panel.find_elements(By.CSS_SELECTOR, "ytcp-checkbox-lit"):
                 if not box.is_displayed():
                     continue
-                if re.search(r"none of the above|không có nội dung nào ở trên|không có mục nào ở trên", box.text or "", re.I):
+                if re.search(r"none of the above|không có nội dung nào ở trên|không có mục nào ở trên|ไม่มีข้อใดข้างต้น", box.text or "", re.I):
                     return box
             return None
 
@@ -881,7 +901,7 @@ class StudioPublishingEditor:
                 return explicit
             return driver.execute_script("""
                 const panel = arguments[0];
-                const re = /submit\\s*rating|gửi\\s*đánh\\s*giá|\\bsubmit\\b|^gửi\\b/i;
+                const re = /submit\\s*rating|gửi\\s*đánh\\s*giá|ส่งระดับเนื้อหา|ส่งการให้คะแนน|\\bsubmit\\b|^gửi\\b|^ส่ง$/i;
                 for (const host of panel.querySelectorAll('ytcp-button')) {
                     if (host.closest('ytcp-banner')) continue;
                     if (host.getAttribute('aria-disabled') === 'true') continue;
@@ -991,6 +1011,128 @@ class StudioPublishingEditor:
         if visible(dialog, "ytcp-video-visibility-select") is None:
             raise PublishingBrowserError("Chưa chuyển được tới bước Chế độ hiển thị trong hộp thoại bản nháp Studio.")
 
+    @staticmethod
+    def _build_date_candidates(driver, field, expected_date, current_date) -> list[str]:
+        raw_candidates = driver.execute_script(r"""
+            const [field, target, current] = arguments;
+            const rawBase = String(document.documentElement.lang || '').trim();
+            const clean = v => String(v || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\s]/g, '');
+            const rawValue = String(field.value || '').trim();
+            const value = clean(rawValue);
+            const curDate = current ? new Date(Date.UTC(current.year, current.month, current.day, 12)) : null;
+            const tgtDate = new Date(Date.UTC(target.year, target.month, target.day, 12));
+            const EN_SHORT = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+            const TH_SHORT = ['ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.','ต.ค.','พ.ย.','ธ.ค.'];
+            const enUs = `${EN_SHORT[target.month]} ${target.day}, ${target.year}`;
+            const enGb = `${target.day} ${EN_SHORT[target.month]} ${target.year}`;
+            const thGreg = `${target.day} ${TH_SHORT[target.month]} ${target.year}`;
+            const thBud = `${target.day} ${TH_SHORT[target.month]} ${target.year + 543}`;
+            const out = [];
+            const add = v => {
+                const s = String(v || '').trim();
+                if (s && !out.includes(s)) out.push(s);
+            };
+            const baseList = rawBase
+                ? [rawBase, rawBase + '-u-ca-gregory', rawBase + '-u-ca-buddhist', rawBase + '-u-nu-latn', rawBase + '-u-nu-arab']
+                : [];
+            const locales = ['en-US', 'en-GB', 'vi-VN', 'de-DE', 'th-TH-u-ca-gregory', 'th-TH-u-ca-buddhist', ...baseList];
+            if (curDate && value) {
+                for (const locale of locales) {
+                    for (const month of ['numeric', '2-digit', 'short', 'long']) {
+                        for (const day of ['numeric', '2-digit']) {
+                            try {
+                                const fmt = new Intl.DateTimeFormat(locale, {year: 'numeric', month, day, timeZone: 'UTC'});
+                                if (clean(fmt.format(curDate)) === value) {
+                                    add(fmt.format(tgtDate));
+                                }
+                            } catch {}
+                        }
+                    }
+                }
+            }
+            const hasLatin = /[A-Za-z]/.test(rawValue);
+            const hasThai = /[\u0e00-\u0e7f]/.test(rawValue);
+            const baseIsThai = rawBase.toLowerCase().startsWith('th');
+            const normDigits = rawValue.replace(/[\u0e50-\u0e59]/g, ch => String(ch.charCodeAt(0) - 0x0e50));
+            if (out.length === 0) {
+                if (hasLatin && !hasThai) {
+                    if (/^\d{1,2}\s+[A-Za-z]/.test(normDigits)) {
+                        add(enGb); add(enUs);
+                    } else {
+                        add(enUs); add(enGb);
+                    }
+                } else if (hasThai) {
+                    const yMatch = normDigits.match(/\b(\d{4})\b/);
+                    const parsedYear = yMatch ? Number(yMatch[1]) : 0;
+                    const curYear = current && current.year ? Number(current.year) : 2000;
+                    if (parsedYear >= curYear + 500) {
+                        add(thBud); add(thGreg);
+                    } else {
+                        add(thGreg); add(thBud);
+                    }
+                } else if (rawBase && !baseIsThai) {
+                    try {
+                        add(new Intl.DateTimeFormat(rawBase, {year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC'}).format(tgtDate));
+                    } catch {}
+                }
+            }
+            add(enUs);
+            add(enGb);
+            if (hasThai || baseIsThai) {
+                add(thGreg);
+                add(thBud);
+            }
+            return out;
+        """, field, expected_date, current_date)
+        if isinstance(raw_candidates, list):
+            candidates = [str(item).strip() for item in raw_candidates if str(item or "").strip()]
+            if candidates:
+                return candidates
+        elif isinstance(raw_candidates, str) and raw_candidates.strip():
+            return [raw_candidates.strip()]
+        month_name = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")[expected_date["month"]]
+        return [
+            f"{month_name} {expected_date['day']}, {expected_date['year']}",
+            f"{expected_date['day']} {month_name} {expected_date['year']}",
+        ]
+
+    @staticmethod
+    def _build_time_candidates(current_time: str, target: datetime) -> list[str]:
+        raw_time = str(current_time or "")
+        clean_time = _normalize_locale_text(raw_time)
+        candidates: list[str] = []
+
+        def add(value: str) -> None:
+            s = str(value or "").strip()
+            if s and s not in candidates:
+                candidates.append(s)
+
+        if re.search(r"\b[AP]M\b", clean_time, re.I):
+            primary = target.strftime("%I:%M %p").lstrip("0")
+        elif any(marker in clean_time for marker in ("ص", "م")):
+            suffix = "ص" if target.hour < 12 else "م"
+            primary = f"{target.strftime('%I:%M').lstrip('0')} {suffix}"
+        elif re.search(r"\b(?:SA|CH)\b", clean_time, re.I):
+            suffix = "SA" if target.hour < 12 else "CH"
+            primary = f"{target.strftime('%I:%M').lstrip('0')} {suffix}"
+        elif any(marker in clean_time for marker in ("ก่อนเที่ยง", "หลังเที่ยง")):
+            suffix = "ก่อนเที่ยง" if target.hour < 12 else "หลังเที่ยง"
+            primary = f"{target.strftime('%I:%M').lstrip('0')} {suffix}"
+        elif re.search(r"น\.?(?:\s|$)", clean_time):
+            primary = f"{target.strftime('%H:%M')} น."
+        else:
+            primary = target.strftime("%H:%M")
+
+        if re.search(r"[\u0660-\u0669]", raw_time):
+            primary = primary.translate(_ASCII_TO_ARABIC_DIGITS)
+
+        add(primary)
+        add(target.strftime("%H:%M"))
+        add(target.strftime("%I:%M %p").lstrip("0"))
+        if re.search(r"[\u0e00-\u0e7f]", raw_time):
+            add(f"{target.strftime('%H:%M')} น.")
+        return candidates
+
     def _fill_schedule(self, driver, select, publish_at, *, original=None):
         current_state = original if original is not None else self._state(driver, select)
         if not current_state.get("scheduled"):
@@ -1006,48 +1148,54 @@ class StudioPublishingEditor:
             self.controls._click_control(driver, lambda:visible(select, "#datepicker-trigger ytcp-dropdown-trigger"),
                                          message="Chưa mở được ô ngày đăng.")
             field = wait_for(lambda:visible(driver, "ytcp-date-picker input"), timeout=15, message="Chưa tải được ô nhập ngày đăng.")
-            date_text = driver.execute_script(r"""
-                const [field,target,current]=arguments, baseLocale=document.documentElement.lang||'en-US';
-                const clean=v=>String(v||'').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\s]/g,'');
-                const value=clean(field.value), date=new Date(Date.UTC(current.year,current.month,current.day,12));
-                const locales=[baseLocale, baseLocale+'-u-nu-latn', baseLocale+'-u-nu-arab', 'en-US'];
-                for(const locale of locales)for(const month of ['numeric','2-digit','short','long'])for(const day of ['numeric','2-digit']){
-                    try{
-                        const format=new Intl.DateTimeFormat(locale,{year:'numeric',month,day,timeZone:'UTC'});
-                        if(clean(format.format(date))===value)
-                            return format.format(new Date(Date.UTC(target.year,target.month,target.day,12)));
-                    }catch{}
-                }
-                return new Intl.DateTimeFormat(baseLocale,{year:'numeric',month:'short',day:'numeric',timeZone:'UTC'})
-                    .format(new Date(Date.UTC(target.year,target.month,target.day,12)));
-            """, field, expected_date, state["date"])
-            set_text(driver, field, date_text, commit=Keys.ENTER, force=True)
-            wait_for(lambda:self._state(driver, select).get("date")==expected_date, timeout=10,
-                     message="Studio chưa nhận đúng ngày đăng; chưa bấm Lưu.")
-            wait_for(lambda:visible(driver, "ytcp-date-picker input") is None, timeout=10,
-                     message="Ô chọn ngày chưa đóng sau khi nhập; chưa bấm Lưu.")
+            date_candidates = self._build_date_candidates(driver, field, expected_date, state["date"])
+            date_accepted = False
+            for idx, date_text in enumerate(date_candidates):
+                field = visible(driver, "ytcp-date-picker input")
+                if field is None:
+                    self.controls._click_control(driver, lambda:visible(select, "#datepicker-trigger ytcp-dropdown-trigger"),
+                                                 message="Chưa mở lại được ô ngày đăng.")
+                    field = wait_for(lambda:visible(driver, "ytcp-date-picker input"), timeout=15, message="Chưa tải được ô nhập ngày đăng.")
+                set_text(driver, field, date_text, commit=Keys.ENTER, force=True)
+                wait_timeout = 10 if idx == len(date_candidates) - 1 else 2.5
+                try:
+                    wait_for(lambda:self._state(driver, select).get("date")==expected_date, timeout=wait_timeout,
+                             message="Studio chưa nhận đúng ngày đăng; chưa bấm Lưu.")
+                    date_accepted = True
+                    break
+                except PublishingBrowserError:
+                    continue
+            if not date_accepted:
+                raise PublishingBrowserError("Studio chưa nhận đúng ngày đăng; chưa bấm Lưu.")
+            try:
+                wait_for(lambda:visible(driver, "ytcp-date-picker input") is None, timeout=3,
+                         message="Ô chọn ngày chưa đóng sau khi nhập; chưa bấm Lưu.")
+            except PublishingBrowserError:
+                driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+                wait_for(lambda:visible(driver, "ytcp-date-picker input") is None, timeout=7,
+                         message="Ô chọn ngày chưa đóng sau khi nhập; chưa bấm Lưu.")
         expected_seconds = target.hour * 3600 + target.minute * 60
         state = self._state(driver, select)
         if state.get("seconds") != expected_seconds:
             field = wait_for(lambda:visible(select, "ytcp-datetime-picker #time-of-day-container input"),
                              timeout=10, message="Chưa tìm thấy ô giờ đăng.")
             current_time = field_text(driver, field)
-            clean_time = _normalize_locale_text(current_time)
-            if re.search(r"\b[AP]M\b", clean_time, re.I):
-                text = target.strftime("%I:%M %p").lstrip("0")
-            elif any(marker in clean_time for marker in ("ص", "م")):
-                suffix = "ص" if target.hour < 12 else "م"
-                text = f"{target.strftime('%I:%M').lstrip('0')} {suffix}"
-            elif re.search(r"\b(?:SA|CH)\b", clean_time, re.I):
-                suffix = "SA" if target.hour < 12 else "CH"
-                text = f"{target.strftime('%I:%M').lstrip('0')} {suffix}"
-            else:
-                text = target.strftime("%H:%M")
-            if re.search(r"[\u0660-\u0669]", str(current_time)):
-                text = text.translate(_ASCII_TO_ARABIC_DIGITS)
-            set_text(driver, field, text, commit=(Keys.ENTER, Keys.TAB), force=True)
-            wait_for(lambda:self._state(driver, select).get("seconds")==expected_seconds, timeout=10,
-                     message="Studio chưa nhận đúng giờ đăng; chưa bấm Lưu.")
+            time_candidates = self._build_time_candidates(current_time, target)
+            time_accepted = False
+            for idx, text in enumerate(time_candidates):
+                field = wait_for(lambda:visible(select, "ytcp-datetime-picker #time-of-day-container input"),
+                                 timeout=10, message="Chưa tìm thấy ô giờ đăng.")
+                set_text(driver, field, text, commit=(Keys.ENTER, Keys.TAB), force=True)
+                wait_timeout = 10 if idx == len(time_candidates) - 1 else 2.5
+                try:
+                    wait_for(lambda:self._state(driver, select).get("seconds")==expected_seconds, timeout=wait_timeout,
+                             message="Studio chưa nhận đúng giờ đăng; chưa bấm Lưu.")
+                    time_accepted = True
+                    break
+                except PublishingBrowserError:
+                    continue
+            if not time_accepted:
+                raise PublishingBrowserError("Studio chưa nhận đúng giờ đăng; chưa bấm Lưu.")
         state = self._state(driver, select)
         if not state.get("scheduled") or state.get("timestamp") != int(publish_at) or state.get("offset") != 420:
             raise PublishingBrowserError("Ngày/giờ công khai Studio nhận còn khác lịch UTC+7 đã chọn; chưa bấm Lưu.")
@@ -1125,8 +1273,7 @@ class StudioPublishingEditor:
             raise PublishingBrowserError("Chưa có phiên kênh để đọc lại lịch trong Studio.")
         driver = _new_driver()
         try:
-            driver.execute_cdp_cmd("Emulation.setTimezoneOverride", {"timezoneId":"Asia/Bangkok"})
-            inject_cookies_via_cdp(driver, channel.cookies)
+            self._prepare_studio_driver(driver, channel.cookies)
             proof = self._inspect_schedule_in_driver(driver, channel_id, video_id)
             persist_studio_browser_auth(driver, channel_id, channel.cookies)
             return proof
@@ -1150,8 +1297,7 @@ class StudioPublishingEditor:
         results = {}
         driver = _new_driver()
         try:
-            driver.execute_cdp_cmd("Emulation.setTimezoneOverride", {"timezoneId":"Asia/Bangkok"})
-            inject_cookies_via_cdp(driver, channel.cookies)
+            self._prepare_studio_driver(driver, channel.cookies)
             total = len(unique_ids)
             for index, video_id in enumerate(unique_ids, 1):
                 check_stopped()
@@ -1189,8 +1335,7 @@ class StudioPublishingEditor:
         saved_thumbnail = bool(thumbnail_uploaded) or verify()
         driver = _new_driver(network_events=True)
         try:
-            driver.execute_cdp_cmd("Emulation.setTimezoneOverride", {"timezoneId":"Asia/Bangkok"})
-            inject_cookies_via_cdp(driver, channel.cookies)
+            self._prepare_studio_driver(driver, channel.cookies)
             self._open(driver, video_id)
             mode = self._wait_editor_mode(driver)
             scope = self._open_draft_dialog(driver, video_id, channel_id=channel_id) if mode == "draft" else driver

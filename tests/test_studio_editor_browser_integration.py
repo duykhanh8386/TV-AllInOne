@@ -14,6 +14,7 @@ from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.keys import Keys
 
+from src.cookie_utils import studio_english_cookies
 from src.module.base import studio_video_from_payload
 from src.publishing_browser import PublishingBrowserError, StudioThumbnailBrowser
 from src.publishing_thumbnails import ThumbnailReadback
@@ -693,6 +694,129 @@ class StudioEditorUnitTests(unittest.TestCase):
         driver.get.assert_called_once_with(
             f"https://studio.youtube.com/channel/{CHANNEL}/videos/upload?d=ud&udvid={VIDEO}&hl=en"
         )
+
+    def test_studio_english_cookies_rewrites_thai_pref_hl_to_en(self):
+        self.assertEqual(studio_english_cookies([]), [])
+        original = [
+            {"name": "PREF", "value": "f6=400&hl=th&tz=Asia.Bangkok", "domain": ".youtube.com"},
+            {"name": "SID", "value": "abc", "domain": ".youtube.com"},
+        ]
+        rewritten = studio_english_cookies(original)
+        self.assertEqual(rewritten[0]["value"], "f6=400&hl=en&tz=Asia.Bangkok")
+        self.assertEqual(original[0]["value"], "f6=400&hl=th&tz=Asia.Bangkok")
+        no_pref = [{"name": "SID", "value": "abc", "domain": ".youtube.com"}]
+        added = studio_english_cookies(no_pref)
+        self.assertEqual(len(added), 2)
+        self.assertEqual(added[1]["name"], "PREF")
+        self.assertEqual(added[1]["value"], "hl=en")
+
+    def test_parse_timezone_offset_handles_thai_text_and_thai_digits(self):
+        for note in ("(GMT+07:00) เวลาอินโดจีน - กรุงเทพฯ", "(GMT+๐๗:๐๐)"):
+            with self.subTest(note=note):
+                self.assertEqual(_parse_timezone_offset(note), 420)
+
+    def test_fill_schedule_never_types_thai_buddhist_date_into_english_picker_when_html_lang_is_th(self):
+        driver = Mock()
+        select = Mock()
+        date_field = Mock()
+        time_field = Mock()
+        editor = StudioPublishingEditor(StudioThumbnailBrowser())
+        date_field_open = {"open": True}
+        current_state = {
+            "scheduled": True,
+            "date": {"year": 2099, "month": 0, "day": 3},
+            "seconds": 0,
+            "timezoneIndex": 0,
+            "offset": 420,
+            "timestamp": STAMP,
+        }
+        typed_dates = []
+
+        def fake_build_date(_drv, _fld, _expected, _cur):
+            return ["2 Jan 2099", "Jan 2, 2099"]
+
+        def fake_set_text(_drv, node, text, **_kw):
+            if node is date_field:
+                typed_dates.append(text)
+                if text == "2 Jan 2099":
+                    current_state["date"] = {"year": 2099, "month": 0, "day": 2}
+                    date_field_open["open"] = False
+            elif node is time_field:
+                current_state["seconds"] = 18 * 3600
+
+        def fake_visible(_scope, selector):
+            if selector == "ytcp-date-picker input":
+                return date_field if date_field_open["open"] else None
+            if selector == "ytcp-datetime-picker #time-of-day-container input":
+                return time_field
+            return Mock()
+
+        with patch.object(editor, "_state", side_effect=lambda *_: dict(current_state)), \
+                patch.object(editor, "_local_timezone"), \
+                patch.object(editor, "_build_date_candidates", side_effect=fake_build_date), \
+                patch("src.studio_publishing_editor.field_text", return_value="00:00"), \
+                patch("src.studio_publishing_editor.set_text", side_effect=fake_set_text), \
+                patch("src.studio_publishing_editor.visible", side_effect=fake_visible):
+            editor.controls._click_control = Mock()
+            editor._fill_schedule(driver, select, STAMP, original=dict(current_state))
+
+        self.assertEqual(typed_dates, ["2 Jan 2099"])
+        self.assertFalse(any("2642" in d or "ม.ค." in d for d in typed_dates))
+
+    def test_fill_schedule_retries_english_date_and_time_when_mixed_thai_display_is_rejected(self):
+        driver = Mock()
+        select = Mock()
+        date_field = Mock()
+        time_field = Mock()
+        editor = StudioPublishingEditor(StudioThumbnailBrowser())
+        date_field_open = {"open": True}
+        current_state = {
+            "scheduled": True,
+            "date": {"year": 2099, "month": 0, "day": 3},
+            "seconds": 0,
+            "timezoneIndex": 0,
+            "offset": 420,
+            "timestamp": STAMP,
+        }
+        typed_dates = []
+        typed_times = []
+
+        def fake_set_text(_drv, node, text, **_kw):
+            if node is date_field:
+                typed_dates.append(text)
+                if text == "Jan 2, 2099":
+                    current_state["date"] = {"year": 2099, "month": 0, "day": 2}
+                    date_field_open["open"] = False
+            elif node is time_field:
+                typed_times.append(text)
+                if text == "18:00":
+                    current_state["seconds"] = 18 * 3600
+
+        def fake_visible(_scope, selector):
+            if selector == "ytcp-date-picker input":
+                return date_field if date_field_open["open"] else None
+            if selector == "ytcp-datetime-picker #time-of-day-container input":
+                return time_field
+            return Mock()
+
+        def fake_wait_for(callback, timeout=60, message=""):
+            result = callback()
+            if result:
+                return result
+            raise PublishingBrowserError(message)
+
+        with patch.object(editor, "_state", side_effect=lambda *_: dict(current_state)), \
+                patch.object(editor, "_local_timezone"), \
+                patch.object(editor, "_build_date_candidates", return_value=["2 ม.ค. 2642", "Jan 2, 2099", "2 Jan 2099"]), \
+                patch("src.studio_publishing_editor.field_text", return_value="6:00 หลังเที่ยง"), \
+                patch("src.studio_publishing_editor.set_text", side_effect=fake_set_text), \
+                patch("src.studio_publishing_editor.visible", side_effect=fake_visible), \
+                patch("src.studio_publishing_editor.wait_for", side_effect=fake_wait_for):
+            editor.controls._click_control = Mock()
+            editor._fill_schedule(driver, select, STAMP, original=dict(current_state))
+
+        self.assertEqual(typed_dates, ["2 ม.ค. 2642", "Jan 2, 2099"])
+        self.assertEqual(typed_times, ["6:00 หลังเที่ยง", "18:00"])
 
 
 @unittest.skipUnless(os.environ.get('TV_PUBLISHING_BROWSER_TESTS')=='1','opt-in localhost Chrome test')

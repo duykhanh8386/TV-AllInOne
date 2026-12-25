@@ -3,6 +3,8 @@
 Cookie utilities: normalise Selenium cookies for storage and inject via CDP.
 """
 
+import re
+
 import requests
 from loguru import logger
 
@@ -192,6 +194,39 @@ _SAMESITE_STORAGE_TO_CDP = {
     "unspecified": "None",
     "no_restriction": "None",
 }
+
+
+def studio_english_cookies(cookies: list | None) -> list:
+    """Return a shallow-copied cookie list with YouTube PREF cookie forced to hl=en."""
+    if not cookies:
+        return []
+    result: list[dict] = []
+    has_pref = False
+    for raw in cookies:
+        if not isinstance(raw, dict):
+            result.append(raw)
+            continue
+        item = dict(raw)
+        if str(item.get("name") or "").strip().upper() == "PREF":
+            has_pref = True
+            val = str(item.get("value") or "").strip()
+            if re.search(r"(?:^|&)hl=[^&]*", val):
+                val = re.sub(r"(?:^|(?<=&))hl=[^&]*", "hl=en", val)
+            else:
+                val = f"{val}&hl=en" if val else "hl=en"
+            item["value"] = val
+        result.append(item)
+    if not has_pref:
+        result.append(
+            {
+                "name": "PREF",
+                "value": "hl=en",
+                "domain": ".youtube.com",
+                "path": "/",
+                "secure": True,
+            }
+        )
+    return result
 
 
 def inject_cookies_via_cdp(driver, cookies: list) -> int:

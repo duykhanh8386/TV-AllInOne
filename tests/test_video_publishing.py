@@ -23,7 +23,7 @@ from src.publishing_browser import ChatGPTSessionNeedsAction
 from src.video_publishing import (
     REFERENCE_SELECTION_VERSION, copyright_category, first_song, has_schedule_info, parse_chatgpt_cookies, plan_daily,
     publishing_row_matches, publishing_row_selectable, publishing_video_type,
-    reference_search_query, reference_video_id, schedule_timestamp, studio_schedule_result, thumbnail_file_stem,
+    reference_search_query, reference_video_id, schedule_timestamp, strip_search_icons, studio_schedule_result, thumbnail_file_stem,
 )
 from src.video_publishing_tasks import STATE_KEY, VideoPublishingController
 from src.video_scan_dates import VIETNAM_TIMEZONE
@@ -186,6 +186,39 @@ class ReferenceAndCookieTests(unittest.TestCase):
         self.assertEqual(first_song("Mix", "[00:00] - Canção de Fé\n03:00 Outra"), "Canção de Fé")
         self.assertEqual(first_song("Mix", "1. Canção de Fé 00:00\n2. Outra 03:00"), "Canção de Fé")
         self.assertEqual(first_song("Fallback title", "No chapters"), "Fallback title")
+
+    def test_strip_search_icons_removes_emojis_but_preserves_thai_and_accents(self):
+        self.assertEqual(
+            strip_search_icons("🎵 เจ็บ\u200bกว่าเธอ – ดอน สอนระเบียบ 🎶✨"),
+            "เจ็บกว่าเธอ – ดอน สอนระเบียบ",
+        )
+        self.assertEqual(
+            strip_search_icons("🔥 1️⃣ Cứ Đi Rồi Sẽ Đến ❤️‍🔥 ▶️ 🇹🇭 ★"),
+            "Cứ Đi Rồi Sẽ Đến",
+        )
+        self.assertEqual(reference_video_id("🎵 Song [ZoHtnOPSE80] ✨"), "ZoHtnOPSE80")
+        self.assertEqual(reference_search_query("🎵 Song [ZoHtnOPSE80] ✨.mp4"), "Song")
+        self.assertEqual(reference_search_query("🎧 Song🎵Artist 🔥"), "Song Artist")
+        self.assertEqual(first_song("Mix", "🎵 00:00 🎶 Canção de Fé ✨"), "Canção de Fé")
+        self.assertEqual(first_song("Mix", "1️⃣ [00:00] - Cứ Đi Rồi Sẽ Đến 🔥"), "Cứ Đi Rồi Sẽ Đến")
+        self.assertEqual(first_song("🎵 เจ็บ\u200bกว่าเธอ – ดอน สอนระเบียบ 🎶", "No chapters"), "เจ็บกว่าเธอ – ดอน สอนระเบียบ")
+
+    def test_controller_sanitizes_song_icons_on_load_and_set_song(self):
+        storage = MemoryState()
+        storage.data[STATE_KEY] = {
+            "settings": {},
+            "rows": [
+                row(VIDEO, song="🎵 เจ็บ\u200bกว่าเธอ 🎶", status="scanned"),
+                row(OTHER, song="🎵 Keep Published 🎶", status="successful"),
+            ],
+        }
+        controller = VideoPublishingController(storage=storage)
+        self.assertEqual(controller.rows[0]["song"], "เจ็บกว่าเธอ")
+        self.assertEqual(controller.rows[1]["song"], "🎵 Keep Published 🎶")
+        controller.set_song(VIDEO, "🔥 Canção de Fé ✨")
+        self.assertEqual(controller.rows[0]["song"], "Canção de Fé")
+        with self.assertRaises(ValueError):
+            controller.set_song(VIDEO, "🎵✨🔥")
 
     def test_search_ignores_ads_and_shorts(self):
         data = {"contents": [{"adSlotRenderer": {"videoRenderer": {"videoId": OTHER}}},
