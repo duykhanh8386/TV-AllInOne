@@ -837,18 +837,24 @@ class IModule(ABC):
             return _response_json_or_error(response, "reauth request")
 
         for attempt in range(2):
+            stage = "attestation"
             try:
                 res = fetch_attestation_context()
                 if not res.get("ctx"):
                     raise YouTubeRequestError("YouTube attestation response is missing ctx")
+                stage = "reauth"
                 res = fetch_reauth_context(res["ctx"])
                 if not res.get("encodedReauthProofToken") or not res.get("sessionRiskCtx"):
                     raise YouTubeRequestError("YouTube reauth response is missing encodedReauthProofToken or sessionRiskCtx")
                 break
             except YouTubeRequestError as exc:
                 # Refresh one time for malformed/expired attestation state.
-                # Do not hide permission errors, rate limits or server failures.
-                if attempt or exc.status_code not in {None, 400}:
+                # Allow HTTP 403 on att/esr (expired BotGuard proof) while
+                # keeping reauth permission errors unretried.
+                can_refresh = exc.status_code in {None, 400} or (
+                    stage == "attestation" and exc.status_code == 403
+                )
+                if attempt or not can_refresh:
                     raise
                 if not self._can_run_browser_refresh(channel_id):
                     logger.warning(
@@ -857,10 +863,18 @@ class IModule(ABC):
                         int(self._BROWSER_REFRESH_COOLDOWN_SECONDS),
                     )
                     raise
-                logger.warning("Refreshing Studio authentication after a rejected token request: channel={} HTTP={}", channel_id, exc.status_code)
+                logger.warning("Refreshing Studio authentication after a rejected token request: channel={} stage={} HTTP={}", channel_id, stage, exc.status_code)
                 self._record_browser_refresh(channel_id)
                 from src.channel_refresh import refresh_challenge_and_botguard
-                refresh_challenge_and_botguard(channel_id)
+                try:
+                    refresh_challenge_and_botguard(channel_id)
+                except TaskStopped:
+                    raise
+                except RuntimeError as refresh_exc:
+                    raise YouTubeRequestError(
+                        str(refresh_exc),
+                        status_code=exc.status_code,
+                    ) from refresh_exc
                 refreshed = get_channels_info(channel_id)
                 if refreshed is None:
                     raise YouTubeRequestError("Channel was removed while refreshing Studio authentication") from exc

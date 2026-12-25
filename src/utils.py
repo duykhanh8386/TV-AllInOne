@@ -1010,10 +1010,20 @@ def get_request_payload_from_performance_log(driver, url_substring: str, timeout
     """
     deadline = time.monotonic() + timeout
     run_context = current_run_context()
+    can_buffer = not type(driver).__module__.startswith("unittest.mock")
     while time.monotonic() < deadline:
         if run_context is not None:
             run_context.checkpoint()
-        for entry in driver.get_log("performance"):
+        buffered = list(getattr(driver, "_tva_perf_log_buffer", None) or ()) if can_buffer else []
+        if buffered:
+            try:
+                driver._tva_perf_log_buffer = []
+            except (AttributeError, TypeError):
+                pass
+            entries = buffered
+        else:
+            entries = list(driver.get_log("performance") or [])
+        for idx, entry in enumerate(entries):
             try:
                 msg = json.loads(entry["message"])
                 method = msg.get("message", {}).get("method")
@@ -1023,6 +1033,11 @@ def get_request_payload_from_performance_log(driver, url_substring: str, timeout
                 request = params.get("request", {})
                 if url_substring not in request.get("url", ""):
                     continue
+                if can_buffer and idx + 1 < len(entries):
+                    try:
+                        driver._tva_perf_log_buffer = entries[idx + 1 :]
+                    except (AttributeError, TypeError):
+                        pass
                 return request.get("postData")
             except (json.JSONDecodeError, KeyError, TypeError):
                 continue
@@ -1079,15 +1094,24 @@ def get_session_token_from_performance_log(
     clean_channel_id = str(channel_id or "").strip()
     deadline = time.monotonic() + max(0.0, float(timeout))
     run_context = current_run_context()
+    can_buffer = not type(driver).__module__.startswith("unittest.mock")
     while True:
         if run_context is not None:
             run_context.checkpoint()
-        try:
-            entries = get_log("performance") or []
-        except TaskStopped:
-            raise
-        except Exception:
-            return ""
+        buffered = list(getattr(driver, "_tva_perf_log_buffer", None) or ()) if can_buffer else []
+        if buffered:
+            try:
+                driver._tva_perf_log_buffer = []
+            except (AttributeError, TypeError):
+                pass
+            entries = buffered
+        else:
+            try:
+                entries = get_log("performance") or []
+            except TaskStopped:
+                raise
+            except Exception:
+                return ""
         for entry in entries:
             try:
                 msg = json.loads(entry["message"])

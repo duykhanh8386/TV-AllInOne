@@ -1496,6 +1496,51 @@ class SeoGenerationTests(unittest.TestCase):
                     controller._process(controller.settings, Mock(), image, "run")
                 thumbnail.publish.assert_not_called()
 
+    def test_scan_skips_expired_channel_names_it_and_keeps_healthy_channels(self):
+        from src.module.base import YouTubeRequestError
+
+        storage = MemoryState()
+        listing = Mock()
+
+        def list_side_effect(channel_id, **_kwargs):
+            if channel_id == CHANNEL:
+                raise YouTubeRequestError("YouTube attestation request failed (HTTP 401)", status_code=401)
+            return ([video(OTHER, channel_id=CHANNEL2)], None)
+
+        listing.list_all_videos.side_effect = list_side_effect
+        controller = VideoPublishingController(storage=storage, module=Mock(), listing=listing)
+        controller.settings.update(channel_ids=[CHANNEL, CHANNEL2])
+        connected = [
+            SimpleNamespace(id=CHANNEL, name="Kênh Hết Hạn"),
+            SimpleNamespace(id=CHANNEL2, name="Kênh Sống"),
+        ]
+        with patch("src.video_publishing_tasks.get_channels_info", return_value=connected), \
+                patch("src.video_publishing_tasks.logger.error") as log_err:
+            controller._scan(controller.settings, Mock())
+        self.assertEqual([item["channel_id"] for item in controller.rows], [CHANNEL2])
+        self.assertIn("Kênh Hết Hạn", controller.message)
+        self.assertIn(CHANNEL, controller.message)
+        self.assertIn("HTTP 401", controller.message)
+        self.assertIn(CHANNEL, str(log_err.call_args))
+
+    def test_scan_single_expired_channel_raises_error_with_channel_name_and_id(self):
+        from src.module.base import YouTubeRequestError
+
+        storage = MemoryState()
+        listing = Mock()
+        listing.list_all_videos.side_effect = YouTubeRequestError(
+            "YouTube attestation request failed (HTTP 401)", status_code=401
+        )
+        controller = VideoPublishingController(storage=storage, module=Mock(), listing=listing)
+        controller.settings.update(channel_ids=[CHANNEL])
+        connected = [SimpleNamespace(id=CHANNEL, name="Kênh Hết Hạn")]
+        with patch("src.video_publishing_tasks.get_channels_info", return_value=connected), \
+                patch("src.video_publishing_tasks.logger.error"):
+            controller._worker("scan", create_run_context("scan-expired-single"))
+        self.assertIn("Kênh Hết Hạn", controller.message)
+        self.assertIn(CHANNEL, controller.message)
+        self.assertIn("Load lại kênh", controller.message)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1068,6 +1068,96 @@ class CookiePersistenceHardeningTests(unittest.TestCase):
             for c in saved["cookies"]
         ))
 
+    def test_attestation_http403_triggers_single_browser_refresh_and_recovers(self):
+        channel_id = "att-403-refresh-test"
+        self.addCleanup(IModule.invalidate_session_token_cache, channel_id)
+        module = IModule()
+        old = SimpleNamespace(
+            id=channel_id, role="OWNER", delegated_session_id="del-1",
+            challenge="old-ch", botguardResponse="old-bg",
+            cookies=[{"name": "SAPISID", "value": "sap-1", "domain": ".youtube.com"}],
+            cookie_string=lambda: "SAPISID=sap-1",
+            studio_context={},
+            session_token="", session_token_updated_at=0,
+        )
+        fresh = SimpleNamespace(
+            id=channel_id, role="OWNER", delegated_session_id="del-1",
+            challenge="fresh-ch", botguardResponse="fresh-bg",
+            cookies=[{"name": "SAPISID", "value": "sap-1", "domain": ".youtube.com"}],
+            cookie_string=lambda: "SAPISID=sap-1",
+            studio_context={},
+            session_token="", session_token_updated_at=0,
+        )
+        responses = [
+            SimpleNamespace(status_code=403, json=lambda: {"error": {"message": "forbidden"}}),
+            SimpleNamespace(status_code=200, json=lambda: {"ctx": "fresh-ctx"}),
+            SimpleNamespace(status_code=200, json=lambda: {"encodedReauthProofToken": "p", "sessionRiskCtx": "r"}),
+            SimpleNamespace(status_code=200, json=lambda: {"sessionToken": "recovered-tok"}),
+        ]
+        with (
+            patch("src.module.base.post_with_stop", side_effect=responses) as post,
+            patch("src.channel_refresh.refresh_challenge_and_botguard") as refresh,
+            patch("src.module.base.get_channels_info", return_value=fresh),
+        ):
+            token = module._get_session_token(old)
+        self.assertEqual(token, "recovered-tok")
+        refresh.assert_called_once_with(channel_id)
+        self.assertEqual(post.call_count, 4)
+
+    def test_performance_log_buffer_preserves_session_token_emitted_with_attestation(self):
+        import json
+        from src.utils import get_request_payload_from_performance_log, get_session_token_from_performance_log
+
+        class FakeDriver:
+            def __init__(self):
+                self._batches = [
+                    [
+                        {
+                            "message": json.dumps({
+                                "message": {
+                                    "method": "Network.requestWillBeSent",
+                                    "params": {
+                                        "request": {
+                                            "method": "POST",
+                                            "url": "https://studio.youtube.com/youtubei/v1/att/esr?alt=json",
+                                            "postData": '{"challenge":"c","botguardResponse":"b"}',
+                                        }
+                                    },
+                                }
+                            })
+                        },
+                        {
+                            "message": json.dumps({
+                                "message": {
+                                    "method": "Network.requestWillBeSent",
+                                    "params": {
+                                        "request": {
+                                            "method": "POST",
+                                            "url": "https://studio.youtube.com/youtubei/v1/creator/list_creator_videos?alt=json",
+                                            "postData": json.dumps({
+                                                "context": {
+                                                    "user": {"delegationContext": {"externalChannelId": "UC123"}},
+                                                    "request": {"sessionInfo": {"token": "buffered-live-tok"}},
+                                                }
+                                            }),
+                                        }
+                                    },
+                                }
+                            })
+                        },
+                    ],
+                    [],
+                ]
+
+            def get_log(self, _name):
+                return self._batches.pop(0) if self._batches else []
+
+        driver = FakeDriver()
+        payload = get_request_payload_from_performance_log(driver, "youtubei/v1/att/esr?alt=json", timeout=1.0)
+        self.assertEqual(payload, '{"challenge":"c","botguardResponse":"b"}')
+        token = get_session_token_from_performance_log(driver, "UC123", timeout=0.5)
+        self.assertEqual(token, "buffered-live-tok")
+
 
 if __name__ == "__main__":
     unittest.main()

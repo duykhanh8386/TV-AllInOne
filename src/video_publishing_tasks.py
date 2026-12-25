@@ -27,6 +27,7 @@ from src.publishing_browser import ChatGPTSessionNeedsAction, StudioThumbnailBro
 from src.state_manager import state_manager
 from src.task_runtime import TaskStopped, bind_run_context, check_stopped, create_run_context
 from src.utils import get_channels_info
+from src.youtube_auth import MissingSapisidCookieError
 from src.video_publishing import (
     COPYRIGHT_LABELS, PUBLISHING_SCAN_SCHEMA_VERSION, REFERENCE_SELECTION_VERSION, copyright_category, copyright_unrecognized, first_song,
     VIDEO_SCOPE_LABELS, VIDEO_TYPE_LABELS, has_schedule_info, plan_daily, positive_seconds,
@@ -483,18 +484,27 @@ class VideoPublishingController:
             locations = " > ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in frames)
             chain.append(f"{type(current).__name__}[{locations}]")
             current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
-        logger.error("Publishing failed: channel={} video={} step={} type={} stack={}",
+        status_code = exc.status_code if isinstance(exc, YouTubeRequestError) else None
+        http_part = f" http={status_code}" if status_code is not None else ""
+        logger.error("Publishing failed: channel={} video={} step={} type={}{} stack={}",
                      row.get("channel_id", "") if row else "", row.get("video_id", "") if row else "",
-                     step, type(exc).__name__, " | caused by ".join(chain))
+                     step, type(exc).__name__, http_part, " | caused by ".join(chain))
 
     def _scan(self, settings, reference):
         self.schedule_issues, self._schedule_cache = {}, {}
         channels = list(settings["channel_ids"])
         if settings["channel_source"] == "links":
             channels = reference.resolve_channels(settings["channel_links"])
-        connected = {channel.id for channel in get_channels_info() or []}
+        connected_list = list(get_channels_info() or [])
+        connected = {channel.id for channel in connected_list}
+        channel_names = {
+            channel.id: str(getattr(channel, "name", "") or "").strip()
+            for channel in connected_list
+            if getattr(channel, "id", "")
+        }
         if not channels or any(channel not in connected for channel in channels):
             raise ValueError("Link kênh phải là kênh đã đăng nhập trong mục Tài khoản & kênh.")
+        unique_channels = list(dict.fromkeys(channels))
         manual = parse_manual_title_ids(settings["manual_ids"]) if settings["manual_ids"].strip() else []
         manual_set = set(manual)
         skip_public = not manual and settings["scope"] not in {"all", "public"}
@@ -504,122 +514,148 @@ class VideoPublishingController:
         excluded_audio_ids = set()
         excluded_audio_count = 0
         checked_audio_count = 0
-        for channel_id in dict.fromkeys(channels):
-            self._progress(f"Đang quét kênh {channel_id}…")
-            seen, tokens, videos, draft_ids = {}, set(), [], set()
-            # Include explicit draft listing; not every Studio account returns
-            # drafts in the unfiltered list.
-            for draft_only in (False, True):
-                token = None
-                tokens.clear()
-                pass_count = 0
-                while True:
-                    check_stopped()
-                    list_kwargs = {"limit": 100, "page_token": token, "draft_only": draft_only}
-                    if not draft_only and skip_public:
-                        list_kwargs["exclude_public"] = True
-                    page, next_token = self.listing.list_all_videos(channel_id, **list_kwargs)
-                    for video in page:
-                        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video.id) or video.channel_id != channel_id:
-                            raise ValueError("YouTube trả về video không thuộc kênh đang quét.")
-                        pass_count += 1
-                        if draft_only and _status_indicates_draft(video.draft_status):
-                            draft_ids.add(video.id)
-                        if video.id not in seen:
-                            seen[video.id] = video
-                            videos.append(video)
-                        elif draft_only:
-                            # Draft-specific responses may supply draftStatus
-                            # missing in the broad list. Merge that evidence;
-                            # dropping duplicates here used to lose draft rows.
-                            previous = seen[video.id]
-                            if video.draft_status is not None and video.draft_status != "" and video.draft_status != {}:
-                                previous.draft_status = copy.deepcopy(video.draft_status)
-                            if video.privacy:
-                                previous.privacy = video.privacy
-                            if getattr(video, "video_stream_url", "") and not getattr(previous, "video_stream_url", ""):
-                                previous.video_stream_url = video.video_stream_url
-                    self._progress(f"Kênh {channel_id} · đã đọc {len(videos)} video…")
-                    if not next_token or (newest_limit is not None and pass_count >= newest_limit):
-                        break
-                    if next_token in tokens:
-                        raise ValueError("YouTube trả về phân trang lặp; đã dừng quét.")
-                    tokens.add(next_token)
-                    token = next_token
-            videos = self._resolve_schedules(channel_id, videos, draft_ids=draft_ids)
-            occupied[channel_id] = [stamp for video in videos if (stamp := schedule_timestamp(video))]
-            if manual:
-                videos = [video for video in videos if video.id in manual_set]
-                videos.sort(key=lambda video: manual.index(video.id))
-            else:
-                from src.video_scan_dates import _timestamp
+        failed_channels: list[tuple[str, str, str]] = []
+        for channel_id in unique_channels:
+            try:
+                self._progress(f"Đang quét kênh {channel_id}…")
+                seen, tokens, videos, draft_ids = {}, set(), [], set()
+                # Include explicit draft listing; not every Studio account returns
+                # drafts in the unfiltered list.
+                for draft_only in (False, True):
+                    token = None
+                    tokens.clear()
+                    pass_count = 0
+                    while True:
+                        check_stopped()
+                        list_kwargs = {"limit": 100, "page_token": token, "draft_only": draft_only}
+                        if not draft_only and skip_public:
+                            list_kwargs["exclude_public"] = True
+                        page, next_token = self.listing.list_all_videos(channel_id, **list_kwargs)
+                        for video in page:
+                            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video.id) or video.channel_id != channel_id:
+                                raise ValueError("YouTube trả về video không thuộc kênh đang quét.")
+                            pass_count += 1
+                            if draft_only and _status_indicates_draft(video.draft_status):
+                                draft_ids.add(video.id)
+                            if video.id not in seen:
+                                seen[video.id] = video
+                                videos.append(video)
+                            elif draft_only:
+                                # Draft-specific responses may supply draftStatus
+                                # missing in the broad list. Merge that evidence;
+                                # dropping duplicates here used to lose draft rows.
+                                previous = seen[video.id]
+                                if video.draft_status is not None and video.draft_status != "" and video.draft_status != {}:
+                                    previous.draft_status = copy.deepcopy(video.draft_status)
+                                if video.privacy:
+                                    previous.privacy = video.privacy
+                                if getattr(video, "video_stream_url", "") and not getattr(previous, "video_stream_url", ""):
+                                    previous.video_stream_url = video.video_stream_url
+                        self._progress(f"Kênh {channel_id} · đã đọc {len(videos)} video…")
+                        if not next_token or (newest_limit is not None and pass_count >= newest_limit):
+                            break
+                        if next_token in tokens:
+                            raise ValueError("YouTube trả về phân trang lặp; đã dừng quét.")
+                        tokens.add(next_token)
+                        token = next_token
+                videos = self._resolve_schedules(channel_id, videos, draft_ids=draft_ids)
+                occupied[channel_id] = [stamp for video in videos if (stamp := schedule_timestamp(video))]
+                if manual:
+                    videos = [video for video in videos if video.id in manual_set]
+                    videos.sort(key=lambda video: manual.index(video.id))
+                else:
+                    from src.video_scan_dates import _timestamp
 
-                videos.sort(key=lambda video: _timestamp(video.time_created_seconds) or 0, reverse=settings["order"] == "newest")
-            if not manual and not settings["scan_all"]:
-                videos = videos[:int(settings["limit"])]
-            audio_results = {}
-            if audio_mode == "complete_audio":
-                inspect_all_types = bool(manual) or settings["scope"] in {"all", "scheduled", "public"}
-                audio_targets = [
-                    video for video in videos
-                    if inspect_all_types or publishing_video_type(video) in {"draft", "private", "unlisted"}
-                ]
-                if audio_targets:
-                    missing_urls = [video.id for video in audio_targets if not getattr(video, "video_stream_url", "")]
-                    if missing_urls:
-                        fetched = self._read_videos_batch(channel_id, missing_urls)
-                        for video in audio_targets:
-                            detailed = fetched.get(video.id)
-                            if detailed is not None and getattr(detailed, "video_stream_url", ""):
-                                video.video_stream_url = detailed.video_stream_url
-                    self._progress(f"Kênh {channel_id} · đang kiểm tra âm thanh gốc của {len(audio_targets)} video…")
-                    audio_results = self.audio_checker(
-                        channel_id,
-                        audio_targets,
-                        on_progress=lambda done, total, vid, ch=channel_id: self._progress(
-                            f"Kênh {ch} · kiểm tra âm thanh gốc ({done}/{total}) · {vid}…"
-                        ),
-                    )
-                    checked_audio_count += len(audio_targets)
-            for video in videos:
-                audio_result = audio_results.get(video.id)
-                if audio_result is not None and audio_result.status in {"intermittent", "silent"}:
-                    excluded_audio_ids.add(video.id)
-                    excluded_audio_count += 1
-                    continue
-                category = copyright_category(video)
-                copyright_raw = copyright_unrecognized(video) if category == "unknown" else ""
-                if copyright_raw:
-                    logger.info("Unrecognized copyright state: channel={} video={} raw={}", channel_id, video.id, copyright_raw)
-                kind = publishing_video_type(video)
-                row = {"video_id": video.id, "channel_id": channel_id, "old_title": video.title,
-                       "old_description": video.description, "song": first_song(video.title, video.description),
-                       "duration_seconds": (positive_seconds(video.duration_ms) or 0) / 1000,
-                       "copyright": category, "copyright_label": COPYRIGHT_LABELS[category],
-                       "classification_version": PUBLISHING_SCAN_SCHEMA_VERSION, "draft_status": copy.deepcopy(video.draft_status),
-                       "visibility_type": kind, "visibility_label": VIDEO_TYPE_LABELS[kind], "selected": False, "status": "scanned"}
-                if copyright_raw:
-                    row["copyright_raw"] = copyright_raw
-                if audio_result is not None:
-                    row["audio_status"] = audio_result.status
-                if stamp := schedule_timestamp(video):
-                    row.update(publish_at=int(stamp),publish_label=datetime.fromtimestamp(stamp,VIETNAM_TIMEZONE).strftime("%d/%m/%Y %H:%M"))
-                reason = publishing_row_disabled_reason(row)
-                issue = self.schedule_issues.get((video.channel_id, video.id))
-                if issue:
-                    reason = issue
-                    row["schedule_unreadable"] = True
-                    row.update(publish_at=None, publish_label="")
-                if audio_result is not None and audio_result.status == "unreadable" and not reason:
-                    reason = audio_result.reason or "Chưa kiểm tra được âm thanh gốc của video; quét lại để kiểm tra."
-                row.update(availability_reason=reason, status="skipped" if reason else "scanned",
-                           detail=reason or "Tích chọn dòng này hoặc chọn hàng loạt theo bộ lọc để xử lý.")
-                rows.append(row)
+                    videos.sort(key=lambda video: _timestamp(video.time_created_seconds) or 0, reverse=settings["order"] == "newest")
+                if not manual and not settings["scan_all"]:
+                    videos = videos[:int(settings["limit"])]
+                audio_results = {}
+                if audio_mode == "complete_audio":
+                    inspect_all_types = bool(manual) or settings["scope"] in {"all", "scheduled", "public"}
+                    audio_targets = [
+                        video for video in videos
+                        if inspect_all_types or publishing_video_type(video) in {"draft", "private", "unlisted"}
+                    ]
+                    if audio_targets:
+                        missing_urls = [video.id for video in audio_targets if not getattr(video, "video_stream_url", "")]
+                        if missing_urls:
+                            fetched = self._read_videos_batch(channel_id, missing_urls)
+                            for video in audio_targets:
+                                detailed = fetched.get(video.id)
+                                if detailed is not None and getattr(detailed, "video_stream_url", ""):
+                                    video.video_stream_url = detailed.video_stream_url
+                        self._progress(f"Kênh {channel_id} · đang kiểm tra âm thanh gốc của {len(audio_targets)} video…")
+                        audio_results = self.audio_checker(
+                            channel_id,
+                            audio_targets,
+                            on_progress=lambda done, total, vid, ch=channel_id: self._progress(
+                                f"Kênh {ch} · kiểm tra âm thanh gốc ({done}/{total}) · {vid}…"
+                            ),
+                        )
+                        checked_audio_count += len(audio_targets)
+                for video in videos:
+                    audio_result = audio_results.get(video.id)
+                    if audio_result is not None and audio_result.status in {"intermittent", "silent"}:
+                        excluded_audio_ids.add(video.id)
+                        excluded_audio_count += 1
+                        continue
+                    category = copyright_category(video)
+                    copyright_raw = copyright_unrecognized(video) if category == "unknown" else ""
+                    if copyright_raw:
+                        logger.info("Unrecognized copyright state: channel={} video={} raw={}", channel_id, video.id, copyright_raw)
+                    kind = publishing_video_type(video)
+                    row = {"video_id": video.id, "channel_id": channel_id, "old_title": video.title,
+                           "old_description": video.description, "song": first_song(video.title, video.description),
+                           "duration_seconds": (positive_seconds(video.duration_ms) or 0) / 1000,
+                           "copyright": category, "copyright_label": COPYRIGHT_LABELS[category],
+                           "classification_version": PUBLISHING_SCAN_SCHEMA_VERSION, "draft_status": copy.deepcopy(video.draft_status),
+                           "visibility_type": kind, "visibility_label": VIDEO_TYPE_LABELS[kind], "selected": False, "status": "scanned"}
+                    if copyright_raw:
+                        row["copyright_raw"] = copyright_raw
+                    if audio_result is not None:
+                        row["audio_status"] = audio_result.status
+                    if stamp := schedule_timestamp(video):
+                        row.update(publish_at=int(stamp),publish_label=datetime.fromtimestamp(stamp,VIETNAM_TIMEZONE).strftime("%d/%m/%Y %H:%M"))
+                    reason = publishing_row_disabled_reason(row)
+                    issue = self.schedule_issues.get((video.channel_id, video.id))
+                    if issue:
+                        reason = issue
+                        row["schedule_unreadable"] = True
+                        row.update(publish_at=None, publish_label="")
+                    if audio_result is not None and audio_result.status == "unreadable" and not reason:
+                        reason = audio_result.reason or "Chưa kiểm tra được âm thanh gốc của video; quét lại để kiểm tra."
+                    row.update(availability_reason=reason, status="skipped" if reason else "scanned",
+                               detail=reason or "Tích chọn dòng này hoặc chọn hàng loạt theo bộ lọc để xử lý.")
+                    rows.append(row)
+            except TaskStopped:
+                raise
+            except (YouTubeRequestError, MissingSapisidCookieError, RuntimeError) as exc:
+                ch_name = channel_names.get(channel_id, "")
+                ch_label = f"{ch_name} ({channel_id})" if ch_name else channel_id
+                status_code = getattr(exc, "status_code", None)
+                code_note = f" [HTTP {status_code}]" if status_code else ""
+                self._log_error(exc, step="scan", row={"channel_id": channel_id, "video_id": ""})
+                failed_channels.append((channel_id, f"{ch_label}{code_note}", self._error(exc)))
+                continue
+        if failed_channels and len(failed_channels) == len(unique_channels):
+            failed_summary = "; ".join(f"{label}: {detail}" for _, label, detail in failed_channels[:5])
+            raise YouTubeRequestError(
+                f"Không quét được kênh do phiên đăng nhập YouTube hết hạn hoặc lỗi xác thực ({failed_summary}). "
+                "Vào Tài khoản & kênh tích chọn kênh đó rồi bấm Load lại kênh."
+            )
+        missing_note = ""
         if manual:
             found = {row["video_id"] for row in rows}
             missing = manual_set - found - excluded_audio_ids
             if missing:
-                raise ValueError("Không tìm thấy Video ID trong các kênh đã chọn: " + ", ".join(sorted(missing)))
+                if not failed_channels:
+                    raise ValueError("Không tìm thấy Video ID trong các kênh đã chọn: " + ", ".join(sorted(missing)))
+                if not rows:
+                    failed_summary = ", ".join(label for _, label, _ in failed_channels[:5])
+                    raise ValueError(
+                        "Không tìm thấy Video ID; các kênh sau bị lỗi phiên YouTube (cần Load lại kênh): " + failed_summary
+                    )
+                missing_note = f" · Chưa thấy {len(missing)} Video ID (có thể thuộc kênh bị bỏ qua)."
         with self.lock:
             self.rows, self.occupied = rows, occupied
             self.settings["channel_filter"] = "all"
@@ -630,7 +666,19 @@ class VideoPublishingController:
                     audio_note = f" · Đã lọc bỏ {excluded_audio_count} video âm thanh ngắt quãng/mất tiếng (kiểu 3s/7s)."
                 elif checked_audio_count:
                     audio_note = " · Đã kiểm tra âm thanh gốc: tất cả video kiểm tra đều đạt."
-            self.message = f"Đã quét {len(rows)} video · {sum(publishing_row_selectable(row) for row in rows)} có thể chọn lên lịch. Lọc loại video bên dưới rồi tích chọn." + audio_note + suffix
+            failed_note = ""
+            if failed_channels:
+                preview = ", ".join(label for _, label, _ in failed_channels[:5])
+                if len(failed_channels) > 5:
+                    preview += "…"
+                failed_note = f" · ⚠ Bỏ qua {len(failed_channels)} kênh lỗi phiên YouTube (cần Load lại kênh): {preview}"
+            self.message = (
+                f"Đã quét {len(rows)} video · {sum(publishing_row_selectable(row) for row in rows)} có thể chọn lên lịch. Lọc loại video bên dưới rồi tích chọn."
+                + audio_note
+                + failed_note
+                + missing_note
+                + suffix
+            )
             self._checkpoint()
 
     def _ensure_generated_seo(self, row, settings, image, folder: Path):
