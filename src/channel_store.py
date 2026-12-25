@@ -240,6 +240,33 @@ class ChannelStore:
         """Remove a stored Studio session token without touching other fields."""
         self.set_session_token(channel_id, "")
 
+    def update_channel_cookies(
+        self,
+        channel_id: str,
+        cookies: list,
+        *,
+        sapisidhash: str = "",
+    ) -> bool:
+        """Update only rotated cookies (and optional sapisidhash) without clearing session_token."""
+        clean_channel_id = str(channel_id or "").strip()
+        if not clean_channel_id or not isinstance(cookies, list) or not cookies:
+            return False
+        cookies_json = json.dumps(cookies, ensure_ascii=False)
+        cookies_expires_at = _compute_cookies_expires_at(cookies)
+        with self._lock:
+            if sapisidhash:
+                cur = self.conn.execute(
+                    "UPDATE channels SET cookies_json=?, cookies_expires_at=?, sapisidhash=? WHERE id=?",
+                    (cookies_json, cookies_expires_at, str(sapisidhash), clean_channel_id),
+                )
+            else:
+                cur = self.conn.execute(
+                    "UPDATE channels SET cookies_json=?, cookies_expires_at=? WHERE id=?",
+                    (cookies_json, cookies_expires_at, clean_channel_id),
+                )
+            self.conn.commit()
+            return (cur.rowcount or 0) > 0
+
     def list_channels(self) -> list[dict]:
         with self._lock:
             rows = self.conn.execute(

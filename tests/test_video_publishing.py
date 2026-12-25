@@ -1404,5 +1404,98 @@ class FastScanTests(unittest.TestCase):
         self.assertEqual(controller.settings["channel_filter"], "all")
 
 
+class SeoGenerationTests(unittest.TestCase):
+    def _make_controller(self, image_gen):
+        storage = MemoryState()
+        module = Mock()
+        module.require_eligible.return_value = video(description="old description")
+        thumbnail = Mock()
+        thumbnail.publish.return_value = {
+            "verified": True, "video_id": VIDEO, "channel_id": CHANNEL,
+            "publish_at": STAMP, "playlist_id": "PL1",
+        }
+        controller = VideoPublishingController(
+            storage=storage, module=module, listing=Mock(),
+            image_factory=lambda _s: image_gen, thumbnail_factory=lambda: thumbnail,
+        )
+        return controller, thumbnail
+
+    def test_generates_caches_and_publishes_chatgpt_seo_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            thumb_file = Path(folder) / "thumb.jpg"
+            thumb_file.write_bytes(b"jpg")
+            image = Mock()
+            image.generate_seo_metadata = Mock(return_value={
+                "title": "Brand New SEO Title",
+                "description": "Brand New SEO Description #music",
+            })
+            controller, thumbnail = self._make_controller(image)
+            controller.settings.update(output_folder=folder, start_date="2099-01-02", hour="18:00")
+            controller.rows = [row(
+                reference={**REFERENCE, "selection_version": REFERENCE_SELECTION_VERSION, "selection": "id"},
+                thumbnail_path=str(thumb_file),
+                publish_at=STAMP,
+                publish_label="02/01/2099 18:00",
+            )]
+            controller._process(controller.settings, Mock(), image, "run")
+
+            sent_meta = thumbnail.publish.call_args.args[3]
+            self.assertEqual(sent_meta["title"], "Brand New SEO Title")
+            self.assertEqual(sent_meta["description"], "Brand New SEO Description #music")
+            self.assertEqual(sent_meta["seo_source"], "chatgpt")
+            seo_files = list((Path(folder) / CHANNEL).glob("*.seo.json"))
+            self.assertEqual(len(seo_files), 1)
+            image.generate_seo_metadata.assert_called_once()
+
+            controller.rows[0]["metadata_copied"] = False
+            controller._ensure_generated_seo(controller.rows[0], controller.settings, image, Path(folder) / CHANNEL)
+            image.generate_seo_metadata.assert_called_once()
+
+    def test_falls_back_to_reference_metadata_when_chatgpt_seo_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            thumb_file = Path(folder) / "thumb.jpg"
+            thumb_file.write_bytes(b"jpg")
+            image = Mock()
+            image.generate_seo_metadata = Mock(side_effect=ValueError("bad json"))
+            controller, thumbnail = self._make_controller(image)
+            controller.settings.update(output_folder=folder, start_date="2099-01-02", hour="18:00")
+            controller.rows = [row(
+                reference={**REFERENCE, "selection_version": REFERENCE_SELECTION_VERSION, "selection": "id"},
+                thumbnail_path=str(thumb_file),
+                publish_at=STAMP,
+                publish_label="02/01/2099 18:00",
+            )]
+            controller._process(controller.settings, Mock(), image, "run")
+
+            sent_meta = thumbnail.publish.call_args.args[3]
+            self.assertEqual(sent_meta["title"], REFERENCE["title"])
+            self.assertEqual(sent_meta["description"], REFERENCE["description"])
+            self.assertEqual(sent_meta["seo_source"], "reference")
+
+    def test_session_action_and_stop_are_not_swallowed_during_seo_generation(self):
+        from src.task_runtime import TaskStopped
+
+        for exc_cls, expected_args in (
+            (ChatGPTSessionNeedsAction, ("need login",)),
+            (TaskStopped, ()),
+        ):
+            with self.subTest(exc=exc_cls.__name__), tempfile.TemporaryDirectory() as folder:
+                thumb_file = Path(folder) / "thumb.jpg"
+                thumb_file.write_bytes(b"jpg")
+                image = Mock()
+                image.generate_seo_metadata = Mock(side_effect=exc_cls(*expected_args))
+                controller, thumbnail = self._make_controller(image)
+                controller.settings.update(output_folder=folder, start_date="2099-01-02", hour="18:00")
+                controller.rows = [row(
+                    reference={**REFERENCE, "selection_version": REFERENCE_SELECTION_VERSION, "selection": "id"},
+                    thumbnail_path=str(thumb_file),
+                    publish_at=STAMP,
+                    publish_label="02/01/2099 18:00",
+                )]
+                with self.assertRaises(exc_cls):
+                    controller._process(controller.settings, Mock(), image, "run")
+                thumbnail.publish.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

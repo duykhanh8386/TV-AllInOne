@@ -3,6 +3,7 @@
 Cookie utilities: normalise Selenium cookies for storage and inject via CDP.
 """
 
+import requests
 from loguru import logger
 
 
@@ -38,6 +39,145 @@ def normalize_cookies_for_storage(selenium_cookies: list) -> list:
             cookie["expirationDate"] = float(c["expirationDate"])
         result.append(cookie)
     return result
+
+
+def _is_google_or_youtube_cookie_domain(domain: str) -> bool:
+    clean = str(domain or "").strip().lstrip(".").casefold()
+    if not clean:
+        return True
+    return (
+        clean == "youtube.com"
+        or clean.endswith(".youtube.com")
+        or clean == "google.com"
+        or clean.endswith(".google.com")
+    )
+
+
+def _normalize_cookie_entry(cookie: dict) -> dict | None:
+    if not isinstance(cookie, dict):
+        return None
+    name = str(cookie.get("name") or "").strip()
+    if not name or cookie.get("value") is None:
+        return None
+    item = dict(cookie)
+    if "expiry" not in item and "expires" in item:
+        try:
+            raw_expires = float(item.get("expires"))
+        except (TypeError, ValueError):
+            raw_expires = -1.0
+        if raw_expires > 0:
+            item["expiry"] = raw_expires
+    if "hostOnly" in item and "storeId" in item:
+        domain = str(item.get("domain") or "")
+        normalized = {
+            "domain": domain,
+            "hostOnly": bool(item.get("hostOnly", not domain.startswith("."))),
+            "httpOnly": bool(item.get("httpOnly", False)),
+            "name": name,
+            "path": str(item.get("path") or "/"),
+            "sameSite": str(item.get("sameSite") or "unspecified"),
+            "secure": bool(item.get("secure", False)),
+            "session": bool(item.get("session", "expirationDate" not in item and "expiry" not in item)),
+            "storeId": str(item.get("storeId") or "0"),
+            "value": str(item.get("value") or ""),
+        }
+        if item.get("expirationDate") is not None:
+            normalized["expirationDate"] = float(item["expirationDate"])
+        elif item.get("expiry") is not None:
+            normalized["expirationDate"] = float(item["expiry"])
+        return normalized
+    return normalize_cookies_for_storage([item])[0]
+
+
+def _cookie_storage_key(cookie: dict) -> tuple[str, str, str]:
+    return (
+        str(cookie.get("name") or ""),
+        str(cookie.get("domain") or "").strip().lstrip(".").casefold(),
+        str(cookie.get("path") or "/"),
+    )
+
+
+def merge_cookies_for_storage(existing_cookies: list, fresh_cookies: list) -> list:
+    """Merge rotated Google/YouTube cookies onto existing stored cookies."""
+    merged: list[dict] = []
+    index_by_key: dict[tuple[str, str, str], int] = {}
+
+    for raw in existing_cookies or []:
+        norm = _normalize_cookie_entry(raw)
+        if norm is None or not _is_google_or_youtube_cookie_domain(norm.get("domain", "")):
+            continue
+        key = _cookie_storage_key(norm)
+        if key in index_by_key:
+            merged[index_by_key[key]] = norm
+        else:
+            index_by_key[key] = len(merged)
+            merged.append(norm)
+
+    for raw in fresh_cookies or []:
+        norm = _normalize_cookie_entry(raw)
+        if norm is None or not _is_google_or_youtube_cookie_domain(norm.get("domain", "")):
+            continue
+        key = _cookie_storage_key(norm)
+        if key in index_by_key:
+            merged[index_by_key[key]] = norm
+        else:
+            index_by_key[key] = len(merged)
+            merged.append(norm)
+
+    return merged
+
+
+def capture_driver_cookies_for_storage(driver, existing_cookies: list | None = None) -> list:
+    """Capture all Google/YouTube cookies from Chrome (CDP preferred) and merge with existing."""
+    raw_fresh: list = []
+    execute_cdp = getattr(driver, "execute_cdp_cmd", None)
+    if callable(execute_cdp):
+        try:
+            cdp = execute_cdp("Network.getAllCookies", {})
+            if isinstance(cdp, dict) and isinstance(cdp.get("cookies"), list) and cdp["cookies"]:
+                raw_fresh = cdp["cookies"]
+        except Exception as exc:
+            logger.debug("Network.getAllCookies unavailable, falling back to get_cookies: {}", exc)
+    if not raw_fresh:
+        get_cookies = getattr(driver, "get_cookies", None)
+        if callable(get_cookies):
+            raw_fresh = get_cookies() or []
+    return merge_cookies_for_storage(existing_cookies or [], raw_fresh)
+
+
+def merge_requests_response_cookies(existing_cookies: list, response) -> list | None:
+    """Return merged cookie list if a requests response rotated any Google/YouTube cookies."""
+    jar = getattr(response, "cookies", None)
+    if not isinstance(jar, requests.cookies.RequestsCookieJar) or len(jar) == 0:
+        return None
+    fresh: list[dict] = []
+    for c in jar:
+        domain = str(getattr(c, "domain", "") or "")
+        if not _is_google_or_youtube_cookie_domain(domain):
+            continue
+        entry = {
+            "name": str(getattr(c, "name", "") or ""),
+            "value": str(getattr(c, "value", "") or ""),
+            "domain": domain,
+            "path": str(getattr(c, "path", "/") or "/"),
+            "secure": bool(getattr(c, "secure", False)),
+        }
+        expires = getattr(c, "expires", None)
+        if expires is not None:
+            try:
+                entry["expiry"] = float(expires)
+            except (TypeError, ValueError):
+                pass
+        fresh.append(entry)
+    if not fresh:
+        return None
+    base = merge_cookies_for_storage(existing_cookies or [], [])
+    merged = merge_cookies_for_storage(base, fresh)
+    if merged == base:
+        return None
+    if not any(c.get("name") == "SAPISID" and c.get("value") for c in merged):
+        return None
+    return merged
 
 
 _SAMESITE_STORAGE_TO_CDP = {

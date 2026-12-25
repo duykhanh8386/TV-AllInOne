@@ -791,5 +791,170 @@ class SessionTokenPersistenceAndReuseTests(unittest.TestCase):
         self.assertGreater(saved["session_token_updated_at"], 0)
 
 
+class CookiePersistenceHardeningTests(unittest.TestCase):
+    def test_merge_cookies_updates_rotated_values_and_preserves_google_cookies(self):
+        from src.cookie_utils import merge_cookies_for_storage
+
+        existing = [
+            {"name": "SAPISID", "value": "sap-1", "domain": ".youtube.com", "path": "/"},
+            {"name": "__Secure-1PSIDTS", "value": "old-ts", "domain": ".youtube.com", "path": "/"},
+            {"name": "LSID", "value": "google-lsid", "domain": "accounts.google.com", "path": "/"},
+        ]
+        fresh = [
+            {"name": "__Secure-1PSIDTS", "value": "new-ts", "domain": ".youtube.com", "path": "/", "expires": 1999999999},
+            {"name": "SIDCC", "value": "new-sidcc", "domain": ".google.com", "path": "/"},
+            {"name": "OTHER", "value": "ignored", "domain": ".example.com", "path": "/"},
+        ]
+        merged = merge_cookies_for_storage(existing, fresh)
+        by_name = {c["name"]: c for c in merged}
+        self.assertEqual(by_name["SAPISID"]["value"], "sap-1")
+        self.assertEqual(by_name["__Secure-1PSIDTS"]["value"], "new-ts")
+        self.assertEqual(by_name["__Secure-1PSIDTS"]["expirationDate"], 1999999999.0)
+        self.assertEqual(by_name["LSID"]["value"], "google-lsid")
+        self.assertEqual(by_name["SIDCC"]["value"], "new-sidcc")
+        self.assertNotIn("OTHER", by_name)
+
+    def test_update_channel_cookies_preserves_session_token_and_metadata(self):
+        import tempfile
+        from pathlib import Path
+        from src.channel_store import ChannelStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ChannelStore(Path(directory) / "channels.db")
+            try:
+                store.init_db()
+                store.upsert_channel({
+                    "id": "UC_COOKIE_TEST",
+                    "name": "Cookie Test",
+                    "cookies": [{"name": "SAPISID", "value": "old-sap", "domain": ".youtube.com"}],
+                    "session_token": "keep-token",
+                    "session_token_updated_at": 1700000000,
+                    "challenge": "keep-challenge",
+                    "botguardResponse": "keep-bg",
+                    "owner_email": "owner@example.com",
+                })
+                before_updated_at = store.conn.execute(
+                    "SELECT updated_at FROM channels WHERE id='UC_COOKIE_TEST'"
+                ).fetchone()["updated_at"]
+                ok = store.update_channel_cookies(
+                    "UC_COOKIE_TEST",
+                    [{"name": "SAPISID", "value": "new-sap", "domain": ".youtube.com", "expirationDate": 1999999999}],
+                    sapisidhash="new-hash",
+                )
+                self.assertTrue(ok)
+                rec = store.get_channel("UC_COOKIE_TEST")
+                self.assertEqual(rec["cookies"][0]["value"], "new-sap")
+                self.assertEqual(rec["sapisidhash"], "new-hash")
+                self.assertEqual(rec["session_token"], "keep-token")
+                self.assertEqual(rec["session_token_updated_at"], 1700000000)
+                self.assertEqual(rec["challenge"], "keep-challenge")
+                self.assertEqual(rec["owner_email"], "owner@example.com")
+                after_updated_at = store.conn.execute(
+                    "SELECT updated_at FROM channels WHERE id='UC_COOKIE_TEST'"
+                ).fetchone()["updated_at"]
+                self.assertEqual(before_updated_at, after_updated_at)
+            finally:
+                store.conn.close()
+
+    def test_absorb_response_cookies_merges_and_persists_rotated_set_cookie(self):
+        import requests
+        import tempfile
+        from pathlib import Path
+        from src.channel_store import ChannelStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ChannelStore(Path(directory) / "channels.db")
+            try:
+                store.init_db()
+                store.upsert_channel({
+                    "id": "UC_RESP_TEST",
+                    "name": "Resp Test",
+                    "cookies": [
+                        {"name": "SAPISID", "value": "sap-val", "domain": ".youtube.com", "path": "/"},
+                        {"name": "__Secure-1PSIDTS", "value": "old-ts", "domain": ".youtube.com", "path": "/"},
+                    ],
+                    "session_token": "tok-keep",
+                    "session_token_updated_at": int(time.time()),
+                })
+                channel = SimpleNamespace(
+                    id="UC_RESP_TEST",
+                    cookies=[
+                        {"name": "SAPISID", "value": "sap-val", "domain": ".youtube.com", "path": "/"},
+                        {"name": "__Secure-1PSIDTS", "value": "old-ts", "domain": ".youtube.com", "path": "/"},
+                    ],
+                )
+                jar = requests.cookies.RequestsCookieJar()
+                jar.set("__Secure-1PSIDTS", "rotated-ts", domain=".youtube.com", path="/")
+                resp = SimpleNamespace(cookies=jar)
+
+                with patch("src.channel_store.channel_store", store):
+                    IModule._absorb_response_cookies(channel, resp)
+
+                self.assertEqual(
+                    {c["name"]: c["value"] for c in channel.cookies}["__Secure-1PSIDTS"],
+                    "rotated-ts",
+                )
+                stored = store.get_channel("UC_RESP_TEST")
+                self.assertEqual(
+                    {c["name"]: c["value"] for c in stored["cookies"]}["__Secure-1PSIDTS"],
+                    "rotated-ts",
+                )
+                self.assertEqual(stored["session_token"], "tok-keep")
+            finally:
+                store.conn.close()
+
+    def test_persist_studio_browser_auth_saves_cookies_and_rejects_logged_out_page(self):
+        import tempfile
+        from pathlib import Path
+        from src.channel_store import ChannelStore
+        from src.publishing_browser import persist_studio_browser_auth
+
+        channel_id = "UC_BROWSER_PERSIST"
+        self.addCleanup(IModule.invalidate_session_token_cache, channel_id)
+        with tempfile.TemporaryDirectory() as directory:
+            store = ChannelStore(Path(directory) / "channels.db")
+            try:
+                store.init_db()
+                store.upsert_channel({
+                    "id": channel_id,
+                    "name": "Browser Persist",
+                    "cookies": [
+                        {"name": "SAPISID", "value": "sap-1", "domain": ".youtube.com", "path": "/"},
+                        {"name": "LSID", "value": "keep-lsid", "domain": "accounts.google.com", "path": "/"},
+                    ],
+                })
+                logged_out_driver = Mock(current_url="https://accounts.google.com/signin")
+                with patch("src.channel_store.channel_store", store):
+                    self.assertFalse(persist_studio_browser_auth(logged_out_driver, channel_id))
+
+                studio_driver = Mock(current_url="https://studio.youtube.com/video/abc12345678/edit")
+                studio_driver.execute_cdp_cmd.return_value = {
+                    "cookies": [
+                        {"name": "SAPISID", "value": "sap-1", "domain": ".youtube.com", "path": "/"},
+                        {"name": "__Secure-1PSIDTS", "value": "cdp-rotated", "domain": ".youtube.com", "path": "/", "expires": 1999999999},
+                    ]
+                }
+                studio_driver.get_log.return_value = []
+                with patch("src.channel_store.channel_store", store), \
+                        patch("src.publishing_browser.get_channels_info", return_value=SimpleNamespace(
+                            id=channel_id, cookies=[], challenge="", botguardResponse="",
+                            delegated_session_id="", role="", studio_context={},
+                            session_token="", session_token_updated_at=0,
+                        )):
+                    ok = persist_studio_browser_auth(
+                        studio_driver, channel_id,
+                        existing_cookies=store.get_channel(channel_id)["cookies"],
+                        live_session_token="live-studio-token",
+                    )
+                self.assertTrue(ok)
+                stored = store.get_channel(channel_id)
+                by_name = {c["name"]: c["value"] for c in stored["cookies"]}
+                self.assertEqual(by_name["__Secure-1PSIDTS"], "cdp-rotated")
+                self.assertEqual(by_name["LSID"], "keep-lsid")
+                self.assertEqual(stored["session_token"], "live-studio-token")
+            finally:
+                store.conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

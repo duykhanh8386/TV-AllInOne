@@ -25,7 +25,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from src.channel_store import channel_store
-from src.cookie_utils import normalize_cookies_for_storage
+from src.cookie_utils import capture_driver_cookies_for_storage, normalize_cookies_for_storage
 from src.module.base import IModule
 from src.utils import (
     create_driver,
@@ -1704,7 +1704,7 @@ class ChannelFetcher:
 
         # Analytics can rotate the cookies used by its attestation request.
         # Store the cookies from the same browser session as the captured proof.
-        cookies = normalize_cookies_for_storage(self.driver.get_cookies())
+        cookies = capture_driver_cookies_for_storage(self.driver)
         sapisidhash = generate_sapisidhash(cookies)
         url = f"https://studio.youtube.com/channel/{id}"
         cookie_string = "; ".join(

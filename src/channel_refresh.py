@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from loguru import logger
 
 from src.channel_store import channel_store
-from src.cookie_utils import inject_cookies_via_cdp, normalize_cookies_for_storage
+from src.cookie_utils import capture_driver_cookies_for_storage, inject_cookies_via_cdp
 from src.utils import (
     create_driver,
     extract_session_token_from_studio_context,
@@ -69,12 +69,28 @@ def refresh_challenge_and_botguard(
         captured_channel_id = delegation.get("externalChannelId")
         if captured_channel_id and captured_channel_id != channel_id:
             raise RuntimeError("Phiên Studio đang ở kênh khác; hãy đăng nhập và chọn đúng kênh.")
-        cookies = normalize_cookies_for_storage(driver.get_cookies())
+        cookies = capture_driver_cookies_for_storage(driver, rec.get("cookies") or [])
         role = (delegation.get("roleType") or {}).get("channelRoleType") or rec.get("role", "")
         session_token = extract_session_token_from_studio_context(
             studio_context, expected_channel_id=channel_id
         )
         session_token_updated_at = int(time.time()) if session_token else 0
+        if not session_token:
+            from src.module.base import IModule
+
+            prev_tok = str(rec.get("session_token") or "").strip()
+            try:
+                prev_ts = int(rec.get("session_token_updated_at") or 0)
+            except (TypeError, ValueError):
+                prev_ts = 0
+            if (
+                prev_tok
+                and prev_ts > 0
+                and (time.time() - prev_ts) < IModule._SESSION_TOKEN_TTL_SECONDS
+                and not IModule._is_rejected_session_token(channel_id, prev_tok)
+            ):
+                session_token = prev_tok
+                session_token_updated_at = prev_ts
 
         channel_store.upsert_channel(
             {

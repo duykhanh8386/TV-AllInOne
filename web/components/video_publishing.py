@@ -11,8 +11,8 @@ from src.video_publishing import (
     COPYRIGHT_LABELS, VIDEO_SCOPE_LABELS, publishing_row_disabled_reason,
     publishing_row_matches, publishing_row_selectable,
 )
-from src.video_publishing_tasks import STATUS_LABELS, get_video_publishing_controller
-from src.phoma_image_generator import IMAGE_MODELS
+from src.video_publishing_tasks import STATUS_LABELS, effective_publish_metadata, get_video_publishing_controller
+from src.phoma_image_generator import DEFAULT_SEO_PROMPT, IMAGE_MODELS
 from web.components.common import create_channel_selection, select_directory
 from web.theme import app_card, page_header, page_shell, section_header
 
@@ -129,6 +129,19 @@ def create_video_publishing_page():
                 ui.button("Tạo lại", on_click=confirm)
         dialog.open()
 
+    def reset_seo():
+        with ui.dialog() as dialog, ui.card():
+            ui.label("Tạo lại Title & Mô tả SEO mới bằng ChatGPT cho các video đã chọn chưa cập nhật metadata lên YouTube?")
+
+            def confirm():
+                if invoke(controller.reset_seo):
+                    dialog.close()
+
+            with ui.row():
+                ui.button("Hủy", on_click=dialog.close).props("flat")
+                ui.button("Tạo lại SEO", on_click=confirm)
+        dialog.open()
+
     def choose_folder():
         folder = select_directory(initial_dir=fields["output_folder"].value or None, title="Chọn thư mục lưu thumbnail")
         if folder:
@@ -144,12 +157,13 @@ def create_video_publishing_page():
     def export():
         stream = io.StringIO(newline="")
         writer = csv.writer(stream)
-        writer.writerow(["Channel ID", "Video ID", "Loại video", "Bản quyền", "Bài nhạc", "Video tham chiếu", "Cách chọn tham chiếu", "Độ lệch giây", "Title mới", "Description mới", "Thumbnail", "Lịch UTC+7", "Trạng thái", "Chi tiết"])
+        writer.writerow(["Channel ID", "Video ID", "Loại video", "Bản quyền", "Bài nhạc", "Video tham chiếu", "Cách chọn tham chiếu", "Độ lệch giây", "Nguồn SEO", "Title mới", "Description mới", "Thumbnail", "Lịch UTC+7", "Trạng thái", "Chi tiết"])
         for row in controller.snapshot()["rows"]:
             reference = row.get("reference") or {}
+            publish_meta = effective_publish_metadata(row)
             values = [row["channel_id"], row["video_id"], row.get("visibility_label", "Cần quét lại loại video"), row["copyright_label"], row["song"], reference.get("url", ""),
                       reference.get("selection_label", ""), reference.get("duration_delta_seconds", ""),
-                      reference.get("title", ""), reference.get("description", ""), row.get("thumbnail_path", ""),
+                      publish_meta.get("seo_source", ""), publish_meta.get("title", ""), publish_meta.get("description", ""), row.get("thumbnail_path", ""),
                       row.get("publish_label", ""), STATUS_LABELS[row["status"]], row.get("detail", "")]
             writer.writerow(["'" + value if isinstance(value, str) and value.startswith(("=", "+", "-", "@")) else value for value in values])
         ui.download(stream.getvalue().encode("utf-8-sig"), "seo_thumbnail_lich_dang.csv", media_type="text/csv")
@@ -163,13 +177,20 @@ def create_video_publishing_page():
             ui.label(f"{row['channel_id']} · {row['video_id']}").classes("text-label-m text-muted")
             ui.label(f"Loại video: {row.get('visibility_label', 'Cần quét lại')} · {row['copyright_label']}").classes("text-body-s")
             reference = row.get("reference") or {}
+            generated_seo = row.get("generated_seo") or {}
+            if generated_seo.get("title"):
+                ui.input("Title SEO mới (ChatGPT)", value=generated_seo["title"]).props("outlined readonly").classes("w-full")
+                ui.textarea("Description SEO mới (ChatGPT)", value=generated_seo.get("description", "")).props("outlined readonly autogrow").classes("w-full")
             if reference:
                 ui.link("Mở video tham chiếu", reference["url"], new_tab=True)
                 ui.label(reference.get("selection_label", "Đã chọn từ phiên trước")).classes("text-body-s text-brand")
                 if row.get("duration_seconds"):
                     ui.label(f"Thời lượng video hiện tại: {row['duration_seconds']:g} giây").classes("text-label-m text-muted")
-                ui.input("Title sẽ chép nguyên văn", value=reference["title"]).props("outlined readonly").classes("w-full")
-                ui.textarea("Description sẽ chép nguyên văn", value=reference["description"]).props("outlined readonly autogrow").classes("w-full")
+                if generated_seo.get("title"):
+                    ui.input("Title tham chiếu gốc", value=reference["title"]).props("outlined readonly").classes("w-full")
+                else:
+                    ui.input("Title tham chiếu (giữ nguyên nếu tạo SEO lỗi)", value=reference["title"]).props("outlined readonly").classes("w-full")
+                    ui.textarea("Description tham chiếu (giữ nguyên nếu tạo SEO lỗi)", value=reference["description"]).props("outlined readonly autogrow").classes("w-full")
                 ui.image(reference["thumbnail"]).classes("w-96 max-w-full")
             query = ui.input("Bài nhạc dùng tìm kiếm", value=row["song"]).props("outlined").classes("w-full")
             if not controller.snapshot()["busy"] and row["status"] not in {"skipped", "successful", "scheduled"} and not row.get("metadata_copied"):
@@ -295,7 +316,7 @@ def create_video_publishing_page():
                          "visibility_label": row.get("visibility_label", "Cần quét lại loại video"),
                          "can_select": not busy and publishing_row_selectable(row),
                          "disabled_reason": "Tác vụ đang chạy." if busy else publishing_row_disabled_reason(row),
-                         "reference_title": (row.get("reference") or {}).get("title", ""),
+                         "reference_title": effective_publish_metadata(row).get("title", ""),
                          "reference_method": (row.get("reference") or {}).get("selection_label", ""),
                          "reference_url": (row.get("reference") or {}).get("url", ""),
                          "publish_label": row.get("publish_label", "")} for row in filtered]
@@ -307,7 +328,7 @@ def create_video_publishing_page():
             syncing["active"] = False
 
     with page_shell(), ui.column().classes("w-full min-w-0 gap-6"):
-        with page_header("SEO, thumbnail & lên lịch", "Chép nguyên title/description từ video tìm kiếm, vẽ lại thumbnail bằng ChatGPT và đăng mỗi ngày một video trên từng kênh.", eyebrow="TÁC VỤ VIDEO"):
+        with page_header("SEO, thumbnail & lên lịch", "Tìm video tham chiếu, dùng ChatGPT viết Title & Mô tả SEO mới (giữ tham chiếu nếu lỗi), vẽ lại thumbnail và đăng mỗi ngày một video trên từng kênh.", eyebrow="TÁC VỤ VIDEO"):
             buttons["export"] = ui.button("Xuất CSV", icon="download", on_click=export).props("outline")
         with app_card():
             with section_header("Nguồn kênh để quét", "Chọn rõ một nguồn trước khi quét."):
@@ -344,7 +365,7 @@ def create_video_publishing_page():
             audio_mode_hint = ui.label().classes("text-label-m text-muted")
             ui.label("Sau khi quét, lọc theo loại video và trạng thái bản quyền trong Danh sách xử lý để chọn video lên lịch.").classes("text-label-m text-muted")
         with app_card():
-            with section_header("ChatGPT vẽ thumbnail", "Tạo ảnh bằng backend phoma ngay trong quy trình SEO."):
+            with section_header("ChatGPT viết SEO & vẽ thumbnail", "Tạo Title/Mô tả SEO mới và vẽ lại thumbnail bằng backend phoma ngay trong quy trình."):
                 buttons["session"] = ui.button("Kiểm tra tài khoản", icon="verified_user", on_click=prepare_session).props("outline")
                 buttons["close_session"] = ui.button("Bỏ phiên xử lý", icon="close", on_click=close_session).props("flat")
             with ui.row().classes("w-full gap-3 items-end"):
@@ -358,13 +379,17 @@ def create_video_publishing_page():
                 buttons["clear_session"] = ui.button("Bỏ session nhập tay", icon="clear", on_click=lambda: invoke(lambda: controller.set_session(""))).props("flat")
             session_hint = ui.label().classes("text-label-m text-muted")
             session_status = ui.label().classes("text-body-s text-brand break-words")
-            ui.label("Tài khoản và access token được lưu không mã hóa trong dữ liệu riêng của tool. Không dùng cookie Selenium cũ. Backend phoma vẫn có thể bị giới hạn hoặc yêu cầu xác minh; khi đó tool báo lỗi/dừng để bạn kiểm tra. Title/description không gửi AI để viết lại.").classes("text-label-m text-muted")
+            ui.label("Tài khoản và access token được lưu không mã hóa trong dữ liệu riêng của tool. Không dùng cookie Selenium cũ. Backend phoma vẫn có thể bị giới hạn hoặc yêu cầu xác minh; khi đó tool báo lỗi/dừng để bạn kiểm tra. Nếu tạo SEO mới thất bại, tool giữ nguyên Title/Mô tả tham chiếu.").classes("text-label-m text-muted")
             with ui.row().classes("w-full gap-3 items-center"):
                 fields["image_model"] = ui.select(list(IMAGE_MODELS), label="Model tạo thumbnail", value=settings["image_model"],
                                                   on_change=lambda e: change("image_model", e.value)).props("outlined")
                 fields["image_cleanup"] = ui.checkbox("Ẩn hội thoại sau khi tạo ảnh", value=settings["image_cleanup"],
                                                       on_change=lambda e: change("image_cleanup", e.value))
                 buttons["reset_images"] = ui.button("Tạo lại ảnh chưa tải", on_click=reset_images).props("outline")
+                buttons["reset_seo"] = ui.button("Tạo lại SEO", on_click=reset_seo).props("outline")
+            fields["seo_prompt"] = ui.textarea("Prompt ChatGPT tạo Title & Mô tả SEO mới ({mp3_name} = tên bài nhạc)", value=settings["seo_prompt"],
+                                               placeholder=DEFAULT_SEO_PROMPT,
+                                               on_change=lambda e: change("seo_prompt", e.value or "")).props("outlined autogrow").classes("w-full")
             fields["image_prompt"] = ui.textarea("Prompt chung vẽ lại thumbnail", value=settings["image_prompt"],
                                                  on_change=lambda e: change("image_prompt", e.value or "")).props("outlined autogrow").classes("w-full")
             with ui.row().classes("w-full gap-3 items-end"):
@@ -402,7 +427,7 @@ def create_video_publishing_page():
             summary = ui.label().classes("text-label-m text-muted")
             columns = [{"name": key, "label": label, "field": key, "align": "left"} for key, label in (
                 ("channel_id", "Kênh"), ("video_id", "Video ID"), ("old_title", "Title hiện tại"), ("visibility_label", "Loại video"), ("copyright_label", "Bản quyền"),
-                ("song", "Bài nhạc tìm kiếm"), ("reference_title", "Title sẽ chép nguyên văn"), ("publish_label", "Ngày giờ UTC+7"),
+                ("song", "Bài nhạc tìm kiếm"), ("reference_title", "Title SEO mới / Tham chiếu"), ("publish_label", "Ngày giờ UTC+7"),
                 ("reference_method", "Cách chọn tham chiếu"),
                 ("status_label", "Trạng thái"), ("detail", "Chi tiết"), ("action", "Xem tham chiếu"))]
             table = ui.table(columns=columns, rows=[], row_key="video_id", selection="multiple", on_select=select_rows, pagination=20).classes("w-full min-w-0").props('wrap-cells no-data-label="Chưa có video. Chọn kênh và bấm Quét video."')

@@ -15,10 +15,16 @@ from selenium.webdriver.common.keys import Keys
 
 from src.cookie_utils import inject_cookies_via_cdp
 from src.module.video_publishing_module import VideoPublishingModule
-from src.publishing_browser import PublishingBrowserError, _new_driver, close_driver, wait_for
+from src.publishing_browser import (
+    PublishingBrowserError,
+    _new_driver,
+    close_driver,
+    persist_studio_browser_auth,
+    wait_for,
+)
 from src.publishing_thumbnails import ThumbnailReadback
 from src.task_runtime import TaskStopped, check_stopped, wait_interruptibly
-from src.utils import get_channels_info
+from src.utils import extract_session_token_from_studio_context, get_channels_info
 from src.video_scan_dates import VIETNAM_TIMEZONE
 
 _BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
@@ -146,6 +152,7 @@ class NativeSave:
     def __init__(self, driver, channel_id, video_id, thumbnail):
         self.driver, self.channel_id, self.video_id, self.thumbnail = driver, channel_id, video_id, thumbnail
         self.requests, self.responses, self.finished = {}, set(), False
+        self.captured_session_token = ""
 
     def __call__(self):
         for entry in self.driver.get_log("performance"):
@@ -161,6 +168,12 @@ class NativeSave:
                     data = json.loads(request.get("postData", ""))
                 except ValueError:
                     continue
+                if not self.captured_session_token and isinstance(data, dict):
+                    token = extract_session_token_from_studio_context(
+                        data.get("context"), expected_channel_id=self.channel_id
+                    )
+                    if token:
+                        self.captured_session_token = token
                 edits = list(_video_edits(data, self.video_id))
                 if edits:
                     ids = {item for edit in edits for key, child in edit.items() if "thumbnail" in key.lower() for item in _image_ids(child)}
@@ -1114,7 +1127,9 @@ class StudioPublishingEditor:
         try:
             driver.execute_cdp_cmd("Emulation.setTimezoneOverride", {"timezoneId":"Asia/Bangkok"})
             inject_cookies_via_cdp(driver, channel.cookies)
-            return self._inspect_schedule_in_driver(driver, channel_id, video_id)
+            proof = self._inspect_schedule_in_driver(driver, channel_id, video_id)
+            persist_studio_browser_auth(driver, channel_id, channel.cookies)
+            return proof
         finally:
             close_driver(driver)
 
@@ -1156,6 +1171,8 @@ class StudioPublishingEditor:
                             for remaining_id in unique_ids[index:]:
                                 results[remaining_id] = exc
                             break
+            if any(isinstance(value, dict) for value in results.values()):
+                persist_studio_browser_auth(driver, channel_id, channel.cookies)
             return results
         finally:
             close_driver(driver)
@@ -1180,6 +1197,7 @@ class StudioPublishingEditor:
             title, description = visible(scope, TITLE), visible(scope, DESCRIPTION)
             validate_metadata(field_text(driver, title), field_text(driver, description), reference, expected_title, expected_description)
             pre_observer = NativeSave(driver, channel_id, video_id, verify)
+            observer = None
             driver.get_log("performance")
             changed = not saved_thumbnail
             if not saved_thumbnail:
@@ -1239,6 +1257,13 @@ class StudioPublishingEditor:
                     on_saved()
                     saved_thumbnail = True
                 if not remaining and saved_thumbnail:
+                    live_token = (
+                        getattr(observer, "captured_session_token", "")
+                        or getattr(pre_observer, "captured_session_token", "")
+                    )
+                    persist_studio_browser_auth(
+                        driver, channel_id, channel.cookies, live_session_token=live_token
+                    )
                     return {**playlist,"verified":True,"video_id":video_id,"channel_id":channel_id,
                             "publish_at":int(publish_at),"thumbnail_asset_id":getattr(verify,"confirmed_asset_id","")}
                 if attempt < 3:

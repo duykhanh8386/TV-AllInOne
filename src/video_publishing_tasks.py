@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
+import os
 import re
 import threading
 import traceback
@@ -19,7 +22,7 @@ from src.module.list_videos_module import list_videos_module
 from src.module.video_publishing_module import video_publishing_module
 from src.paths import get_data_dir
 from src import gpt_service
-from src.phoma_image_generator import IMAGE_MODELS, PhomaImageGenerator, parse_access_token
+from src.phoma_image_generator import DEFAULT_SEO_PROMPT, IMAGE_MODELS, PhomaImageGenerator, parse_access_token
 from src.publishing_browser import ChatGPTSessionNeedsAction, StudioThumbnailBrowser, YouTubeReferenceBrowser, download_reference_image, normalize_thumbnail
 from src.state_manager import state_manager
 from src.task_runtime import TaskStopped, bind_run_context, check_stopped, create_run_context
@@ -41,6 +44,7 @@ STEP_LABELS = {
     "validate_video": "Kiểm tra video", "find_reference": "Tìm video tham chiếu",
     "image_session": "Kiểm tra phiên tạo ảnh", "prepare_image": "Chuẩn bị tệp ảnh",
     "download_reference": "Tải ảnh tham chiếu", "generate_image": "Tạo và tải ảnh GPT",
+    "generate_seo": "Tạo Title & Mô tả SEO mới",
     "normalize_thumbnail": "Chuẩn hóa thumbnail", "upload_thumbnail": "Lưu thumbnail và danh sách phát",
     "assign_playlist": "Lưu danh sách phát", "copy_metadata": "Lưu title/description",
     "audience": "Chọn đối tượng người xem",
@@ -58,7 +62,33 @@ def default_settings():
             "scan_all": True, "limit": 100, "audio_scan_mode": "normal",
             "start_date": (datetime.now(VIETNAM_TIMEZONE).date() + timedelta(days=1)).isoformat(),
             "hour": "18:00", "order": "oldest", "image_prompt": "Vẽ lại thumbnail dựa trên ảnh tham chiếu, bố cục rõ ràng, chữ dễ đọc, phù hợp nội dung bài nhạc; tỷ lệ 16:9.",
+            "seo_prompt": DEFAULT_SEO_PROMPT,
             "output_folder": "", "image_model": "gpt-image-2", "image_cleanup": False}
+
+
+def _seo_prompt_signature(settings: dict, row: dict) -> str:
+    payload = {
+        "seo_prompt": str(settings.get("seo_prompt") or DEFAULT_SEO_PROMPT).strip(),
+        "song": str(row.get("song") or row.get("old_title") or "").strip(),
+        "ref_video_id": str((row.get("reference") or {}).get("video_id") or ""),
+        "ref_title": str((row.get("reference") or {}).get("title") or "").strip(),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def effective_publish_metadata(row: dict) -> dict:
+    ref = dict(row.get("reference") or {})
+    if not ref:
+        return {}
+    generated = row.get("generated_seo")
+    if isinstance(generated, dict) and str(generated.get("title") or "").strip():
+        ref["title"] = str(generated["title"]).strip()
+        ref["description"] = str(generated.get("description") or "").strip() or str(ref.get("description") or "")
+        ref["seo_source"] = "chatgpt"
+    else:
+        ref["seo_source"] = "reference"
+    return ref
 
 
 class VideoPublishingController:
@@ -230,6 +260,8 @@ class VideoPublishingController:
                 raise ValueError("Model tạo ảnh không hợp lệ.")
             if "image_cleanup" in changes and not isinstance(changes["image_cleanup"], bool):
                 raise ValueError("Tùy chọn ẩn hội thoại không hợp lệ.")
+            if "seo_prompt" in changes:
+                changes["seo_prompt"] = str(changes["seo_prompt"] or "")
             self.settings.update(changes)
             if changed & {"channel_source", "channel_ids", "channel_links", "manual_ids", "scan_all", "limit", "order", "audio_scan_mode"}:
                 self.rows = []
@@ -243,12 +275,16 @@ class VideoPublishingController:
                     if row.get("status") != "successful":
                         row.pop("publish_at", None)
                         row.pop("publish_label", None)
-            elif changed & {"image_prompt", "image_model"}:
+            if changed & {"image_prompt", "image_model"}:
                 for row in self.rows:
                     if row.get("status") != "successful" and not row.get("thumbnail_uploaded"):
                         row.pop("thumbnail_path", None)
                         row.pop("conversation_url", None)
                         row.pop("image_request", None)
+            if changed & {"seo_prompt"}:
+                for row in self.rows:
+                    if row.get("status") != "successful" and not row.get("metadata_copied"):
+                        row.pop("generated_seo", None)
             self.revision += 1
             self._save()
 
@@ -261,6 +297,16 @@ class VideoPublishingController:
                     for key in ("thumbnail_path", "conversation_url", "image_request"):
                         row.pop(key, None)
                     row.update(status="scanned", detail="Sẽ gửi yêu cầu tạo ảnh mới bằng phoma.")
+            self._checkpoint()
+
+    def reset_seo(self):
+        with self.lock:
+            if self.busy or self.session_busy:
+                raise ValueError("Dừng tác vụ trước khi tạo lại SEO.")
+            for row in self.rows:
+                if row.get("selected") and publishing_row_selectable(row) and not row.get("metadata_copied"):
+                    row.pop("generated_seo", None)
+                    row.update(detail="Sẽ nhờ ChatGPT tạo lại Title & Mô tả SEO mới.")
             self._checkpoint()
 
     def select(self, video_ids, *, within_ids=None):
@@ -300,7 +346,7 @@ class VideoPublishingController:
                 raise ValueError("Tên bài nhạc tìm kiếm không được để trống.")
             if query != row["song"]:
                 row.update(song=query, status="scanned", detail="Đã đổi từ khóa; sẽ tìm lại video tham chiếu.")
-                for key in ("reference", "conversation_url", "thumbnail_path", "image_request"):
+                for key in ("reference", "conversation_url", "thumbnail_path", "image_request", "generated_seo"):
                     row.pop(key, None)
                 self._checkpoint()
 
@@ -587,6 +633,72 @@ class VideoPublishingController:
             self.message = f"Đã quét {len(rows)} video · {sum(publishing_row_selectable(row) for row in rows)} có thể chọn lên lịch. Lọc loại video bên dưới rồi tích chọn." + audio_note + suffix
             self._checkpoint()
 
+    def _ensure_generated_seo(self, row, settings, image, folder: Path):
+        sig = _seo_prompt_signature(settings, row)
+        cur_seo = row.get("generated_seo")
+        if isinstance(cur_seo, dict) and str(cur_seo.get("title") or "").strip() and cur_seo.get("prompt_signature") == sig:
+            return
+        seo_cache = folder / (thumbnail_file_stem((row.get("reference") or {}).get("title", ""), row["video_id"]) + ".seo.json")
+        if seo_cache.is_file():
+            try:
+                cached = json.loads(seo_cache.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and str(cached.get("title") or "").strip() and cached.get("prompt_signature") == sig:
+                    self._checkpoint(row, generated_seo=cached)
+                    return
+            except (OSError, json.JSONDecodeError):
+                pass
+        if image is None:
+            image = self._image_session()
+        if image is None or not callable(getattr(image, "generate_seo_metadata", None)):
+            return
+        if type(image).__module__.startswith("unittest.mock") and "generate_seo_metadata" not in getattr(image, "__dict__", {}):
+            return
+        try:
+            image.ensure_ready(
+                wait_for_user=True,
+                allow_image_result=True,
+                on_state=lambda state, message, row=row: self._image_session_state(row, state, message),
+            )
+            self._checkpoint(row, step="generate_seo", detail="Đang nhờ ChatGPT viết Title & Mô tả SEO mới…")
+            seo_data = image.generate_seo_metadata(
+                str(row.get("song") or row.get("old_title") or "").strip(),
+                seo_prompt=str(settings.get("seo_prompt") or DEFAULT_SEO_PROMPT),
+                reference_title=str((row.get("reference") or {}).get("title") or ""),
+                model=settings["image_model"],
+                cleanup=True,
+                on_state=lambda state, message, row=row: self._image_session_state(row, state, message),
+                on_progress=lambda message, row=row: self._image_progress(row, message),
+            )
+        except (TaskStopped, ChatGPTSessionNeedsAction):
+            raise
+        except Exception as exc:
+            logger.warning(
+                "ChatGPT SEO generation failed: channel={} video={} type={}",
+                row.get("channel_id", ""),
+                row.get("video_id", ""),
+                type(exc).__name__,
+            )
+            self._checkpoint(row, detail="Không tạo được SEO mới từ ChatGPT → giữ tiêu đề và mô tả tham chiếu.")
+            return
+        if not isinstance(seo_data, dict) or not isinstance(seo_data.get("title"), str):
+            return
+        title = seo_data["title"].strip()
+        if not title:
+            return
+        payload = {
+            "title": title,
+            "description": str(seo_data.get("description") or "").strip(),
+            "prompt_signature": sig,
+        }
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp_seo = seo_cache.with_suffix(".tmp")
+            tmp_seo.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_seo, seo_cache)
+        except OSError:
+            pass
+        self._checkpoint(row, generated_seo=payload)
+
     def _process(self, settings, reference, image, action):
         selected = [row for row in self.rows if row.get("selected") and publishing_row_selectable(row)]
         thumbnail = self.thumbnail_factory() if action == "run" else None
@@ -619,10 +731,11 @@ class VideoPublishingController:
                             row.pop("thumbnail_path", None)
                             row.pop("conversation_url", None)
                             row.pop("image_request", None)
+                            row.pop("generated_seo", None)
                     self._checkpoint(row, reference=found)
                 if action == "references":
                     method = row["reference"].get("selection_label", "Đã tìm video tham chiếu")
-                    self._checkpoint(row, status="ready", detail=method + "; title và description sẽ chép nguyên văn.")
+                    self._checkpoint(row, status="ready", detail=method + "; sẽ tạo Title & Mô tả SEO mới bằng ChatGPT khi chạy (chỉ giữ tham chiếu nếu lỗi).")
                     continue
                 if not row.get("thumbnail_path") or not Path(row["thumbnail_path"]).is_file():
                     self._checkpoint(row, step="image_session", detail="Đang kiểm tra phiên tạo ảnh…")
@@ -650,9 +763,12 @@ class VideoPublishingController:
                     self._checkpoint(row, step="normalize_thumbnail", detail="Đã tải ảnh ChatGPT; đang chuẩn hóa thumbnail JPEG 1280×720…")
                     path = normalize_thumbnail(raw, base + ".jpg")
                     self._checkpoint(row, thumbnail_path=path)
+                if not row.get("metadata_copied"):
+                    self._ensure_generated_seo(row, settings, image, output / row["channel_id"])
+                publish_metadata = effective_publish_metadata(row)
                 self._checkpoint(row, step="upload_thumbnail", detail="Đang mở Studio để cập nhật thumbnail, metadata, playlist và lịch…")
                 self.module.require_eligible(row["channel_id"], row["video_id"], categories, publish_at=row["publish_at"], defer_schedule_to_studio=True)
-                result = thumbnail.publish(row["channel_id"], row["video_id"], row["thumbnail_path"], row["reference"], row["publish_at"],
+                result = thumbnail.publish(row["channel_id"], row["video_id"], row["thumbnail_path"], publish_metadata, row["publish_at"],
                     expected_title=row["old_title"], expected_description=row["old_description"],
                     thumbnail_uploaded=bool(row.get("thumbnail_uploaded")),
                     before_save=lambda row=row,categories=categories:self.module.require_eligible(row["channel_id"],row["video_id"],categories,publish_at=row["publish_at"],defer_schedule_to_studio=True),

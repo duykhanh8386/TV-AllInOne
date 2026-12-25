@@ -11,9 +11,11 @@ from src.utils import get_channels_info
 from src.task_runtime import TaskStopped, post_with_stop, wait_interruptibly
 from src.youtube_auth import (
     MissingSapisidCookieError,
+    generate_sapisidhash,
     sapisid_cookie_fingerprint,
     studio_authorization_header,
 )
+from src.cookie_utils import merge_requests_response_cookies
 from src.video_publishing import copyright_check_status, restriction_details
 
 
@@ -351,6 +353,40 @@ class IModule(ABC):
             )
         )
 
+    @classmethod
+    def _absorb_response_cookies(cls, channel_info, response) -> None:
+        """Merge rotated Set-Cookie values from a Studio HTTP response into storage."""
+        if channel_info is None or response is None:
+            return
+        try:
+            merged = merge_requests_response_cookies(
+                getattr(channel_info, "cookies", None) or [],
+                response,
+            )
+            if not merged:
+                return
+            try:
+                channel_info.cookies = merged
+            except (AttributeError, TypeError):
+                pass
+            channel_id = str(getattr(channel_info, "id", "") or "").strip()
+            if not channel_id:
+                return
+            from src.channel_store import channel_store
+
+            if channel_store.is_initialized():
+                channel_store.update_channel_cookies(
+                    channel_id,
+                    merged,
+                    sapisidhash=generate_sapisidhash(merged),
+                )
+        except Exception as exc:
+            logger.debug(
+                "Could not absorb rotated Studio cookies for {}: {}",
+                getattr(channel_info, "id", ""),
+                exc,
+            )
+
     def _probe_session_token(self, channel_info, session_token: str) -> bool:
         """Verify a session token with a cheap read instead of triggering reauth."""
         clean_token = str(session_token or "").strip()
@@ -386,6 +422,7 @@ class IModule(ABC):
                 headers=headers,
                 json=payload,
             )
+            self._absorb_response_cookies(channel_info, response)
         except TaskStopped:
             raise
         except Exception as exc:
@@ -423,6 +460,7 @@ class IModule(ABC):
         if params is not None:
             kwargs["params"] = params
         response = sender(url, **kwargs)
+        self._absorb_response_cookies(channel_info, response)
         if not (used_cached and self._response_indicates_expired_session_token(response)):
             return response
 
@@ -456,7 +494,9 @@ class IModule(ABC):
             retry_kwargs["session"] = session
         if params is not None:
             retry_kwargs["params"] = params
-        return sender(url, **retry_kwargs)
+        retry_response = sender(url, **retry_kwargs)
+        self._absorb_response_cookies(active_channel, retry_response)
+        return retry_response
 
     def _list_videos(self, channel_id: str, video_type: VideoType, limit: int=50) -> list[Video]:
         channel_info = get_channels_info(channel_id)
@@ -769,6 +809,7 @@ class IModule(ABC):
                     "xguardClientStatus": 0,
                 },
             )
+            self._absorb_response_cookies(channel_info, response)
             return _response_json_or_error(response, "attestation request")
 
         def fetch_reauth_context(ivctx: str) -> dict:
@@ -784,6 +825,7 @@ class IModule(ABC):
                     "botguardResponse": bot_guard_response,
                 },
             )
+            self._absorb_response_cookies(channel_info, response)
             return _response_json_or_error(response, "reauth request")
 
         for attempt in range(2):
@@ -848,6 +890,7 @@ class IModule(ABC):
                 "ctx": session_risk_ctx,
             },
         )
+        self._absorb_response_cookies(channel_info, response)
         res = _response_json_or_error(response, "session token request")
         session_token = res.get("sessionToken")
         if not session_token:
