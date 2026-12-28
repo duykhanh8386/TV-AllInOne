@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import requests
+from src.utils import build_intermittent_audio
 
 from src.audio_integrity import (
     AudioIntegrityResult,
@@ -81,6 +82,42 @@ class AudioIntegrityAnalysisTests(unittest.TestCase):
         ])
         result = analyze_pcm_audio(pcm, total_duration_seconds=14.0)
         self.assertEqual(result.status, "intermittent")
+
+    def test_lead_mute_3s_play_3s_mute_7s_is_detected_on_25s_and_short_samples(self):
+        pcm_25s = _make_pcm_segments([
+            (3.0, False),
+            (3.0, True),
+            (7.0, False),
+            (3.0, True),
+            (6.0, False),
+            (3.0, True),
+        ])
+        self.assertEqual(analyze_pcm_audio(pcm_25s, total_duration_seconds=600.0).status, "intermittent")
+
+        pcm_16s = _make_pcm_segments([
+            (3.0, False),
+            (3.0, True),
+            (7.0, False),
+            (3.0, True),
+        ])
+        self.assertEqual(analyze_pcm_audio(pcm_16s, total_duration_seconds=16.0).status, "intermittent")
+
+        pcm_20s = _make_pcm_segments([
+            (3.0, False),
+            (3.0, True),
+            (7.0, False),
+            (3.0, True),
+            (4.0, False),
+        ])
+        self.assertEqual(analyze_pcm_audio(pcm_20s, total_duration_seconds=20.0).status, "intermittent")
+
+        normal_20s = _make_pcm_segments([
+            (2.0, False),
+            (3.0, True),
+            (5.0, False),
+            (10.0, True),
+        ])
+        self.assertEqual(analyze_pcm_audio(normal_20s, total_duration_seconds=20.0).status, "complete")
 
     def test_normal_audio_with_silent_intro_stays_complete(self):
         short_intro = analyze_pcm_audio(_make_pcm_segments([(1.5, False), (23.5, True)]), total_duration_seconds=300.0)
@@ -213,6 +250,71 @@ class AudioIntegrityStreamingTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+
+class BuildIntermittentAudioTests(unittest.TestCase):
+    def test_volume_expression_guards_leading_mute_and_keeps_legacy_option(self):
+        with patch("src.utils.get_video_duration", return_value=25.0), \
+                patch("src.utils.run_owned_process") as run_proc:
+            dur = build_intermittent_audio("in.mp3", "out.m4v")
+        self.assertEqual(dur, 25.0)
+        cmd = run_proc.call_args.args[0]
+        filter_arg = cmd[cmd.index("-filter_complex") + 1]
+        self.assertEqual(
+            filter_arg,
+            "[0:a]volume=volume='if(lt(t,3.0),0,if(lt(mod(t-3.0,10.0),3.0),1,if(gte(t,22.0),1,0)))':eval=frame[aud]",
+        )
+
+        with patch("src.utils.get_video_duration", return_value=25.0), \
+                patch("src.utils.run_owned_process") as run_proc:
+            build_intermittent_audio("in.mp3", "out.m4v", play_sec=3.0, mute_sec=7.0, lead_mute_sec=0.0)
+        filter_arg = run_proc.call_args.args[0][run_proc.call_args.args[0].index("-filter_complex") + 1]
+        self.assertEqual(
+            filter_arg,
+            "[0:a]volume=volume='if(lt(mod(t,10.0),3.0),1,if(gte(t,22.0),1,0))':eval=frame[aud]",
+        )
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg unavailable")
+    def test_real_ffmpeg_renders_3s_off_3s_on_7s_off_with_3s_tail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "sine_25s.wav"
+            out = root / "gated.m4v"
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=25",
+                    "-c:a", "pcm_s16le", str(src),
+                ],
+                check=True,
+            )
+            dur = build_intermittent_audio(str(src), str(out))
+            self.assertAlmostEqual(dur, 25.0, places=1)
+            decoded = subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-i", str(out), "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+                    "-f", "s16le", "pipe:1",
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+            ).stdout
+
+            def segment_db(start_s: float, end_s: float) -> float:
+                s = int(round(start_s * SAMPLE_RATE)) * 2
+                e = int(round(end_s * SAMPLE_RATE)) * 2
+                chunk = decoded[s:e]
+                samples = struct.unpack(f"<{len(chunk) // 2}h", chunk)
+                rms = math.sqrt(sum(v * v for v in samples) / len(samples)) / 32768.0
+                return 20.0 * math.log10(rms) if rms > 1e-9 else -120.0
+
+            self.assertLessEqual(segment_db(0.25, 2.75), -65.0)
+            self.assertGreaterEqual(segment_db(3.25, 5.75), -35.0)
+            self.assertLessEqual(segment_db(6.25, 12.75), -65.0)
+            self.assertGreaterEqual(segment_db(13.25, 15.75), -35.0)
+            self.assertLessEqual(segment_db(16.25, 21.75), -65.0)
+            self.assertGreaterEqual(segment_db(22.25, 24.75), -35.0)
+            self.assertEqual(analyze_pcm_audio(decoded, total_duration_seconds=25.0).status, "intermittent")
 
 
 if __name__ == "__main__":

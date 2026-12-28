@@ -493,13 +493,20 @@ def list_media_files(folder: str, extensions: set[str]) -> list[Path]:
 
 pass
 pass
-def build_intermittent_audio(music_file: str, audio_out: str, play_sec: float = 3.0, mute_sec: float = 7.0) -> float:
+def build_intermittent_audio(
+    music_file: str,
+    audio_out: str,
+    play_sec: float = 3.0,
+    mute_sec: float = 7.0,
+    lead_mute_sec: float = 3.0,
+) -> float:
     """
     Build a gated (intermittent) audio track spanning the whole music length.
 
-    The music is audible for `play_sec` seconds, silent for `mute_sec` seconds,
-    repeating for the whole music length; the final `play_sec` seconds are
-    always audible.
+    The track starts with `lead_mute_sec` seconds of silence, then repeats
+    `play_sec` seconds audible followed by `mute_sec` seconds silent for the
+    whole music length; the final `play_sec` seconds (after `lead_mute_sec`)
+    are always audible.
 
     Returns the music duration in seconds (dùng làm thời lượng đích khi mux —
     video gốc sẽ được loop cho bằng thời lượng này).
@@ -507,9 +514,19 @@ def build_intermittent_audio(music_file: str, audio_out: str, play_sec: float = 
     dur = get_video_duration(music_file)
     if not dur or dur <= 0:
         raise RuntimeError(f"Could not read music duration: {music_file}")
+    lead = max(0.0, float(lead_mute_sec))
     cycle = play_sec + mute_sec
-    tail_start = max(0.0, dur - play_sec)
-    volume_expr = f"if(lt(mod(t,{cycle}),{play_sec}),1,if(gte(t,{tail_start}),1,0))"
+    tail_start = max(lead, dur - play_sec)
+    if lead > 0:
+        # Guard t < lead first because FFmpeg mod(negative, cycle) is negative,
+        # which would otherwise satisfy lt(mod(...), play_sec).
+        volume_expr = (
+            f"if(lt(t,{lead}),0,"
+            f"if(lt(mod(t-{lead},{cycle}),{play_sec}),1,"
+            f"if(gte(t,{tail_start}),1,0)))"
+        )
+    else:
+        volume_expr = f"if(lt(mod(t,{cycle}),{play_sec}),1,if(gte(t,{tail_start}),1,0))"
     filter_complex = f"[0:a]volume=volume='{volume_expr}':eval=frame[aud]"
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-stream_loop", "-1", "-i", music_file,

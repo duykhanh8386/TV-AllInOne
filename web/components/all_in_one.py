@@ -571,7 +571,7 @@ def create_all_in_one_page() -> None:
             with ui.column().classes("w-full gap-3"):
                 fields["flow_mode"] = ui.radio(
                     {
-                        "add_audio_flow": "Thêm Audio Flow (3s/7s → Upload → Add audio + Âm thanh mô tả → Auto SEO)",
+                        "add_audio_flow": "Thêm Audio Flow (3s tắt / 3s nghe / 7s tắt → Upload → Add audio + Âm thanh mô tả → Auto SEO)",
                         "delete_back_flow": "Xóa Back Flow (Nhạc gốc → Upload → Chờ check bản quyền → Xóa video và dừng)",
                     },
                     value=settings["flow_mode"],

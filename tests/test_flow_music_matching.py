@@ -248,6 +248,11 @@ class FlowMusicMatchingTests(unittest.IsolatedAsyncioTestCase):
             rendered = {call.kwargs["video_file"]: call.kwargs for call in mux.call_args_list}
             audio_sources = {call.kwargs["audio_out"]: call.kwargs["music_file"]
                              for call in intermittent.call_args_list}
+            if module is add_audio_flow:
+                for call in intermittent.call_args_list:
+                    self.assertEqual(call.kwargs["play_sec"], 3.0)
+                    self.assertEqual(call.kwargs["mute_sec"], 7.0)
+                    self.assertEqual(call.kwargs["lead_mute_sec"], 3.0)
             self.assertEqual(len(rendered), len(pending_indexes))
             for index in pending_indexes:
                 item = items[index]

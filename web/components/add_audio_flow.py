@@ -883,7 +883,7 @@ def create_add_audio_flow_page():
 
         return safe_ui("refresh video list", render)
     async def step_merge(item, output_folder, musics, index, run_config):
-        """Render video với nhạc gián đoạn (phát 3s / tắt 7s, 3s cuối luôn có tiếng).
+        """Render video với nhạc gián đoạn (tắt 3s đầu, lặp phát 3s / tắt 7s, 3s cuối luôn có tiếng).
 
         Xuất 2 file: output_{i}.m4v (audio đã mute) và output_{i}_processed.mp4
         (video đã render với audio đó).
@@ -917,6 +917,7 @@ def create_add_audio_flow_page():
             audio_out=audio_out,
             play_sec=3.0,
             mute_sec=7.0,
+            lead_mute_sec=3.0,
         )
         await asyncio.to_thread(
             mux_audio_into_video,

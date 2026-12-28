@@ -462,8 +462,8 @@ class AllInOnePipelineTests(unittest.TestCase):
     def test_standalone_flows_default_name_match_and_shift_d_true(self):
         add_text = Path("web/components/add_audio_flow.py").read_text(encoding="utf-8")
         del_text = Path("web/components/delete_back_flow.py").read_text(encoding="utf-8")
-        self.assertIn('{"loop_transition": True, "match_music_by_name": True, "audio_language": "en"}', add_text)
-        self.assertIn('{"loop_transition": True, "match_music_by_name": True}', del_text)
+        self.assertIn('{"loop_transition": True, "match_music_by_name": True, "channel_logo_enabled": True, "audio_language": "en"}', add_text)
+        self.assertIn('{"loop_transition": True, "match_music_by_name": True, "channel_logo_enabled": True}', del_text)
 
     def test_long_sanitized_title_and_intermittent_cleanup_and_isolated_stage_no_ref_browser(self):
         with tempfile.TemporaryDirectory() as tmp:

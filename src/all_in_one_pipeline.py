@@ -1511,6 +1511,7 @@ class AllInOnePipelineController:
                             audio_out=str(temp_intermittent_audio),
                             play_sec=3.0,
                             mute_sec=7.0,
+                            lead_mute_sec=3.0,
                         )
                     )
                     mux_audio = str(temp_intermittent_audio)

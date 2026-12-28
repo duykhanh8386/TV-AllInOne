@@ -129,12 +129,24 @@ def analyze_pcm_audio(
                     audible_ratio=audible_ratio,
                 )
 
-    if 10.0 <= sample_seconds < 18.0 and long_gaps:
+    if 10.0 <= sample_seconds < 23.0 and long_gaps:
         for g_start, g_end in long_gaps:
+            lead_silent_end = (
+                silent_runs[0][1]
+                if silent_runs and silent_runs[0][0] == 0.0 and silent_runs[0][1] < g_start
+                else 0.0
+            )
+            first_burst_span = g_start - lead_silent_end
+            after_gap_span = sample_seconds - g_end
+            has_subsequent_silence = any(
+                r_start >= g_end and (r_end - r_start) >= MIN_AUDIBLE_BURST_SECONDS
+                for r_start, r_end in silent_runs
+            )
             if (
-                MIN_AUDIBLE_BURST_SECONDS <= g_start <= MAX_AUDIBLE_BURST_SECONDS
-                and _has_audible_in_range(0.0, g_start)
+                MIN_AUDIBLE_BURST_SECONDS <= first_burst_span <= MAX_AUDIBLE_BURST_SECONDS
+                and _has_audible_in_range(lead_silent_end, g_start)
                 and _has_audible_in_range(g_end, sample_seconds)
+                and (sample_seconds < 18.0 or after_gap_span <= 6.5 or has_subsequent_silence)
             ):
                 return AudioIntegrityResult(
                     status="intermittent",
