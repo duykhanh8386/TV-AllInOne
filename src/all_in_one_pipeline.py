@@ -18,6 +18,7 @@ from typing import Any, Callable
 import requests
 from loguru import logger
 
+from src.audio_description_recovery import AUDIO_CONTENT_TYPES, enabled_audio_types
 from src.audio_language import (
     audio_error_message,
     parse_language_codes,
@@ -134,6 +135,7 @@ def default_pipeline_settings() -> dict[str, Any]:
         "match_music_by_name": True,
         "loop_transition": True,
         "audio_languages": "en",
+        "audio_content_types": list(AUDIO_CONTENT_TYPES),
         "image_prompt": DEFAULT_IMAGE_PROMPT,
         "seo_prompt": DEFAULT_SEO_PROMPT,
         "image_model": "gpt-image-2",
@@ -595,6 +597,7 @@ class AllInOnePipelineController:
         self.settings = {**defaults, **filtered_saved}
         if self.settings.get("flow_mode") not in FLOW_MODES:
             self.settings["flow_mode"] = "add_audio_flow"
+        self.settings["audio_content_types"] = list(enabled_audio_types(self.settings))
         self.settings["effect_folders"] = normalize_effect_folders(
             self.settings.get("effect_folders"), min_slots=4
         )
@@ -714,6 +717,8 @@ class AllInOnePipelineController:
             if "flow_mode" in changes and changes["flow_mode"] not in FLOW_MODES:
                 raise ValueError("Chế độ quy trình phải là add_audio_flow hoặc delete_back_flow.")
             updated = dict(changes)
+            if "audio_content_types" in updated:
+                updated["audio_content_types"] = list(enabled_audio_types(updated))
             if "effect_folders" in updated:
                 updated["effect_folders"] = normalize_effect_folders(
                     updated["effect_folders"], min_slots=1
@@ -852,6 +857,12 @@ class AllInOnePipelineController:
                 ch = self.channel_lookup(self.settings["channel_id"])
                 if not ch:
                     raise ValueError("Kênh đã chọn không tồn tại trong kho kênh. Hãy load lại kênh.")
+            if (
+                normalized_action in {"full", "flow_upload"}
+                and self.settings.get("flow_mode") == "add_audio_flow"
+                and not enabled_audio_types(self.settings)
+            ):
+                raise ValueError("Hãy bật Audio ngôn ngữ hoặc Âm thanh mô tả trước khi chạy.")
 
             run = create_run_context(f"all_in_one_{normalized_action}")
             self.busy = True
@@ -1610,58 +1621,72 @@ class AllInOnePipelineController:
             self._wait_add_audio_processed(channel_id, video_id, stem)
             self._checkpoint_item(item, steps={"wait": "successful"})
 
-        languages = parse_language_codes(settings.get("audio_languages") or "en") or ["en"]
-        if item["steps"].get("add_audio") != "successful":
-            self._checkpoint_item(item, steps={"add_audio": "processing"}, detail="Đang Add audio vào video…")
-            try:
-                self._run_add_audio_track(item, channel_id=channel_id, languages=languages)
-            except TaskStopped:
-                raise
-            except Exception as exc:
-                self._checkpoint_item(item, steps={"add_audio": "unsuccessful"})
-                self._push_log(f"{stem}: Add audio lỗi ({exc}); vẫn tiếp tục Âm thanh mô tả.", "error")
+        audio_types = enabled_audio_types(settings)
+        dubbed_enabled = "dubbed" in audio_types
+        description_enabled = "descriptive" in audio_types
+        languages = parse_language_codes(settings.get("audio_languages") or "en") or (["en"] if dubbed_enabled else [])
+        if dubbed_enabled:
+            if item["steps"].get("add_audio") != "successful":
+                self._checkpoint_item(item, steps={"add_audio": "processing"}, detail="Đang Add audio vào video…")
+                try:
+                    self._run_add_audio_track(item, channel_id=channel_id, languages=languages)
+                except TaskStopped:
+                    raise
+                except Exception as exc:
+                    self._checkpoint_item(item, steps={"add_audio": "unsuccessful"})
+                    if description_enabled:
+                        self._push_log(f"{stem}: Add audio lỗi ({exc}); vẫn tiếp tục Âm thanh mô tả.", "error")
+                    else:
+                        self._push_log(f"{stem}: Add audio lỗi ({exc}).", "error")
+        elif item["steps"].get("add_audio") != "successful":
+            self._checkpoint_item(item, steps={"add_audio": "skipped"})
+            self._push_log(f"{stem}: Bỏ qua Add audio (đã tắt).")
 
-        if item["steps"].get("add_description") != "successful":
-            self._checkpoint_item(item, steps={"add_description": "processing"}, detail="Đang thêm Âm thanh mô tả…")
-            try:
-                desc_lang = self.description_audio_fn(
-                    channel_id=channel_id,
-                    video_id=video_id,
-                    audio_path=item["mp3_path"],
-                    languages=languages,
-                    item=item,
-                    audio_mod=self.audio_module,
-                    upload_mod=self.upload_module,
-                    multiply_audio_fn=self.multiply_audio_fn,
-                    persist=lambda: self._checkpoint_item(item),
-                    on_log=lambda msg: self._push_log(f"{stem}: {msg}"),
-                )
-                self._checkpoint_item(
-                    item,
-                    audio_description_language=desc_lang or item.get("audio_description_language", ""),
-                    steps={"add_description": "successful", "delete_back": "skipped"},
-                )
-                if not _has_successful_track(item.get("audio_language_results")):
-                    try:
-                        register_audio_recovery(
-                            channel_id=channel_id,
-                            video_id=video_id,
-                            audio_path=item["mp3_path"],
-                            languages=languages,
-                            repeat_times=1,
-                            extra_minutes=0,
-                            merge_languages=True,
-                        )
-                    except Exception:
-                        pass
-            except TaskStopped:
-                raise
-            except Exception as exc:
-                self._checkpoint_item(
-                    item,
-                    steps={"add_description": "unsuccessful", "delete_back": "skipped"},
-                )
-                self._push_log(f"{stem}: Âm thanh mô tả lỗi ({exc})", "error")
+        if description_enabled:
+            if item["steps"].get("add_description") != "successful":
+                self._checkpoint_item(item, steps={"add_description": "processing"}, detail="Đang thêm Âm thanh mô tả…")
+                try:
+                    desc_lang = self.description_audio_fn(
+                        channel_id=channel_id,
+                        video_id=video_id,
+                        audio_path=item["mp3_path"],
+                        languages=languages,
+                        item=item,
+                        audio_mod=self.audio_module,
+                        upload_mod=self.upload_module,
+                        multiply_audio_fn=self.multiply_audio_fn,
+                        persist=lambda: self._checkpoint_item(item),
+                        on_log=lambda msg: self._push_log(f"{stem}: {msg}"),
+                    )
+                    self._checkpoint_item(
+                        item,
+                        audio_description_language=desc_lang or item.get("audio_description_language", ""),
+                        steps={"add_description": "successful", "delete_back": "skipped"},
+                    )
+                    if not _has_successful_track(item.get("audio_language_results")):
+                        try:
+                            register_audio_recovery(
+                                channel_id=channel_id,
+                                video_id=video_id,
+                                audio_path=item["mp3_path"],
+                                languages=languages,
+                                repeat_times=1,
+                                extra_minutes=0,
+                                merge_languages=True,
+                            )
+                        except Exception:
+                            pass
+                except TaskStopped:
+                    raise
+                except Exception as exc:
+                    self._checkpoint_item(
+                        item,
+                        steps={"add_description": "unsuccessful", "delete_back": "skipped"},
+                    )
+                    self._push_log(f"{stem}: Âm thanh mô tả lỗi ({exc})", "error")
+        elif item["steps"].get("add_description") != "successful":
+            self._checkpoint_item(item, steps={"add_description": "skipped", "delete_back": "skipped"})
+            self._push_log(f"{stem}: Bỏ qua Âm thanh mô tả (đã tắt).")
 
     def _collect_occupied_timestamps(self, channel_id: str) -> list[int]:
         if channel_id in self.occupied:

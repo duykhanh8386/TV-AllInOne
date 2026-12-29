@@ -296,6 +296,108 @@ class FlowAudioDescriptionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 client.delete()
 
+    async def test_audio_type_switches_default_persist_block_empty_and_skip_disabled_step(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "video.mp4").touch()
+            (root / "music.mp3").touch()
+            channel = SimpleNamespace(id="channel", name="Channel", img_src="", owner_email="", overlay_png="")
+
+            def make_saved(audio_types, audio_lang="en"):
+                return {
+                    "video_folder": folder, "music_folder": folder, "output_folder": folder,
+                    "selected_channel": "channel", "audio_language": audio_lang,
+                    "audio_content_types": audio_types,
+                    "statuses": {"video.mp4": {
+                        "video_id": "video", "music_path": str(root / "music.mp3"),
+                        "steps": {
+                            "merge": "successful", "upload": "successful", "wait": "successful",
+                            "add_audio": "pending", "add_description": "pending",
+                        },
+                    }},
+                }
+
+            async def run_page(saved, *, toggle_to=None):
+                client = Client(page("/test-flow-audio-types"), request=None)
+                callbacks = []
+
+                def timer(_interval, callback, **kwargs):
+                    if kwargs.get("once"):
+                        callbacks.append(callback)
+                    return Mock()
+
+                try:
+                    with (
+                        patch.object(flow, "get_channels_info", side_effect=lambda cid=None: channel if cid else [channel]),
+                        patch.object(flow, "state_manager") as state,
+                        patch.object(flow, "get_video_duration", return_value=60),
+                        patch.object(flow.ui, "timer", side_effect=timer),
+                        patch.object(flow.ui, "notify") as notify,
+                        patch.object(flow.upload_video_module, "validate_session"),
+                        patch.object(flow.upload_video_module, "_get_video_info", return_value=SimpleNamespace(
+                            id="video", audio_language="pcm", duration_ms=60000,
+                        )),
+                        patch.object(flow, "multiply_audio"),
+                        patch.object(flow.update_audio_module, "add", return_value=200) as add,
+                        client,
+                    ):
+                        state.load_state.return_value = saved
+                        state.save_state.return_value = True
+                        flow.create_add_audio_flow_page()
+                        for callback in list(callbacks):
+                            result = callback()
+                            if inspect.isawaitable(result):
+                                await result
+                        switches = {
+                            el.text: el for el in client.elements.values()
+                            if isinstance(el, ui.switch) and el.text in {"Audio ngôn ngữ", "Âm thanh mô tả"}
+                        }
+                        self.assertEqual(set(switches), {"Audio ngôn ngữ", "Âm thanh mô tả"})
+                        if toggle_to is not None:
+                            for label, val in toggle_to.items():
+                                switches[label].value = val
+                        button = next(
+                            el for el in client.elements.values()
+                            if isinstance(el, ui.button) and el.text == "Xử lý"
+                        )
+                        listener = next(l for l in button._event_listeners.values() if l.type == "click")
+                        await inspect.getclosurevars(listener.handler).nonlocals["callback"]()
+                        return (
+                            {k: v.value for k, v in switches.items()},
+                            list(add.call_args_list),
+                            list(notify.call_args_list),
+                            state.save_state.call_args.args[1] if state.save_state.call_args else {},
+                        )
+                finally:
+                    client.delete()
+
+            # 1. Defaults both True, turning both OFF blocks run
+            vals_both, calls_empty, notifies_empty, persisted_empty = await run_page(
+                make_saved(["dubbed", "descriptive"]),
+                toggle_to={"Audio ngôn ngữ": False, "Âm thanh mô tả": False},
+            )
+            self.assertEqual(vals_both, {"Audio ngôn ngữ": False, "Âm thanh mô tả": False})
+            self.assertEqual(persisted_empty["audio_content_types"], [])
+            self.assertEqual(calls_empty, [])
+            self.assertTrue(any("Hãy bật Audio ngôn ngữ hoặc Âm thanh mô tả" in str(c) for c in notifies_empty))
+
+            # 2. Only dubbed ON -> skips add_description and marks it skipped
+            _, calls_dub, _, persisted_dub = await run_page(make_saved(["dubbed"], audio_lang="en"))
+            self.assertEqual(len(calls_dub), 1)
+            self.assertEqual(calls_dub[0].kwargs.get("audio_content_type"), None)
+            steps_dub = persisted_dub["statuses"]["video.mp4"]["steps"]
+            self.assertEqual(steps_dub["add_audio"], "successful")
+            self.assertEqual(steps_dub["add_description"], "skipped")
+
+            # 3. Only descriptive ON with empty language input -> skips add_audio and runs original language description
+            _, calls_desc, _, persisted_desc = await run_page(make_saved(["descriptive"], audio_lang=""))
+            self.assertEqual(len(calls_desc), 1)
+            self.assertEqual(calls_desc[0].kwargs.get("audio_content_type"), "descriptive")
+            self.assertEqual(calls_desc[0].kwargs.get("language"), "pcm")
+            steps_desc = persisted_desc["statuses"]["video.mp4"]["steps"]
+            self.assertEqual(steps_desc["add_audio"], "skipped")
+            self.assertEqual(steps_desc["add_description"], "successful")
+
 
 class AudioDescriptionApiTests(unittest.TestCase):
     def test_descriptive_upload_registers_the_type_and_finalizes_the_bytes(self):

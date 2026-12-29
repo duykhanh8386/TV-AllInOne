@@ -14,6 +14,7 @@ from src.all_in_one_pipeline import (
     resolve_item_overlay_text,
     summarize_resolved_overlay,
 )
+from src.audio_description_recovery import AUDIO_CONTENT_TYPES, enabled_audio_types
 from src.phoma_image_generator import IMAGE_MODELS, PhomaImageGenerator, parse_access_token
 from src.playlist_visual_composer import (
     EFFECT_MEDIA_EXTENSIONS,
@@ -419,6 +420,14 @@ def create_all_in_one_page() -> None:
 
             is_add_audio = cur_settings.get("flow_mode") == "add_audio_flow"
             controls["auto_seo_row"].set_visibility(is_add_audio)
+            if "audio_type_row" in controls:
+                controls["audio_type_row"].set_visibility(is_add_audio)
+            cur_audio_types = enabled_audio_types(cur_settings)
+            for kind, key in (("dubbed", "dubbed_switch"), ("descriptive", "description_switch")):
+                sw = fields.get(key)
+                if sw is not None:
+                    sw.set_value(kind in cur_audio_types)
+                    sw.set_enabled(not busy)
             controls["lang_row"].set_visibility(is_add_audio)
             controls["schedule_row"].set_visibility(
                 is_add_audio and bool(cur_settings.get("auto_seo_enabled", True))
@@ -593,6 +602,32 @@ def create_all_in_one_page() -> None:
                     "Quy trình Xóa Back Flow sẽ upload, đợi check bản quyền, xóa video như Tuất Videos rồi dừng (không chạy Auto SEO)."
                 ).classes("text-label-m text-info") as delete_back_note:
                     controls["delete_back_note"] = delete_back_note
+
+                def change_audio_type(kind, event):
+                    cur_selected = list(enabled_audio_types(controller.snapshot()["settings"]))
+                    if bool(event.value) == (kind in cur_selected):
+                        return
+                    if event.value:
+                        cur_selected.append(kind)
+                    else:
+                        cur_selected.remove(kind)
+                    ordered = [value for value in AUDIO_CONTENT_TYPES if value in cur_selected]
+                    change("audio_content_types", ordered)
+
+                with ui.column().classes("w-full gap-1") as audio_type_row:
+                    controls["audio_type_row"] = audio_type_row
+                    ui.label("Loại âm thanh cần xử lý").classes("app-section-title mb-1")
+                    init_types = enabled_audio_types(settings)
+                    with ui.row().classes("gap-4 items-center flex-wrap"):
+                        for kind, key, label in (
+                            ("dubbed", "dubbed_switch", "Audio ngôn ngữ"),
+                            ("descriptive", "description_switch", "Âm thanh mô tả"),
+                        ):
+                            fields[key] = ui.switch(
+                                label,
+                                value=kind in init_types,
+                                on_change=lambda e, kind=kind: change_audio_type(kind, e),
+                            )
 
                 with ui.row().classes("w-full items-center gap-4 flex-wrap") as lang_row:
                     controls["lang_row"] = lang_row

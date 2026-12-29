@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from loguru import logger
 from nicegui import context, ui
+from src.audio_description_recovery import AUDIO_CONTENT_TYPES, enabled_audio_types
 from src.audio_language import (
     audio_error_message,
     call_audio_update_with_retry,
@@ -29,7 +30,7 @@ from src.task_runtime import (
 )
 from src.utils import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, FFprobeError, build_intermittent_audio, get_channels_info, get_video_duration, list_media_files, multiply_audio, mux_audio_into_video, normalize_path
 from web.components.common import create_channel_selection, select_directory, select_file
-from web.components.drawer import nav_state; STEP_STYLE = {"pending": ("schedule", "text-faint", "Chờ"), "processing": ("hourglass_top", "text-info", "Đang xử lý"), "successful": ("check_circle", "text-ok", "Xong"), "stopped": ("stop_circle", "text-warn", "Đã dừng"), "unsuccessful": ("error", "text-bad", "Lỗi")}
+from web.components.drawer import nav_state; STEP_STYLE = {"pending": ("schedule", "text-faint", "Chờ"), "processing": ("hourglass_top", "text-info", "Đang xử lý"), "successful": ("check_circle", "text-ok", "Xong"), "skipped": ("skip_next", "text-muted", "Bỏ qua"), "stopped": ("stop_circle", "text-warn", "Đã dừng"), "unsuccessful": ("error", "text-bad", "Lỗi")}
 from web.theme import app_card, page_header, section_header, workflow_steps
 
 MAX_ACTIVE_VIDEOS = 5
@@ -110,7 +111,20 @@ def _description_language_results(item: dict) -> dict:
     return results
 
 
-def _restore_flow_audio_progress(item: dict, languages: list[str]) -> bool:
+def _enabled_flow_step_keys(audio_types) -> tuple[str, ...]:
+    steps = ["merge", "upload", "wait"]
+    if "dubbed" in audio_types:
+        steps.append("add_audio")
+    if "descriptive" in audio_types:
+        steps.append("add_description")
+    return tuple(steps)
+
+
+def _restore_flow_audio_progress(
+    item: dict,
+    languages: list[str],
+    audio_types=AUDIO_CONTENT_TYPES,
+) -> bool:
     """Resume missing language tracks without repeating video render/upload."""
     steps = item["steps"]
     previous_steps = dict(steps)
@@ -118,15 +132,23 @@ def _restore_flow_audio_progress(item: dict, languages: list[str]) -> bool:
     results = _description_language_results(item)
     source = parse_language_codes(item.get("audio_description_language"))
     targets = list(dict.fromkeys(source + languages))
-    if steps.get("add_description") == "successful" and (
-        not source or len(_completed_audio_languages(targets, results)) != len(targets)
-    ):
-        steps["add_description"] = "pending"
-    if steps.get("add_audio") == "successful" and (
-        len(_completed_audio_languages(languages, item.get("audio_language_results") or {}))
-        != len(languages)
-    ):
-        steps["add_audio"] = "pending"
+    dubbed_enabled = "dubbed" in audio_types
+    description_enabled = "descriptive" in audio_types
+    if description_enabled:
+        if steps.get("add_description") == "skipped":
+            steps["add_description"] = "pending"
+        elif steps.get("add_description") == "successful" and (
+            not source or len(_completed_audio_languages(targets, results)) != len(targets)
+        ):
+            steps["add_description"] = "pending"
+    if dubbed_enabled:
+        if steps.get("add_audio") == "skipped":
+            steps["add_audio"] = "pending"
+        elif steps.get("add_audio") == "successful" and (
+            len(_completed_audio_languages(languages, item.get("audio_language_results") or {}))
+            != len(languages)
+        ):
+            steps["add_audio"] = "pending"
     return steps != previous_steps or results != previous_results
 
 
@@ -559,14 +581,14 @@ def create_add_audio_flow_page():
         page_client = None
     ui_lifecycle = {"available": page_client is not None}
     paths_state = {"video_folder": "", "music_folder": "", "output_folder": ""}
-    options_state = {"loop_transition": True, "match_music_by_name": True, "channel_logo_enabled": True, "audio_language": "en"}
+    options_state = {"loop_transition": True, "match_music_by_name": True, "channel_logo_enabled": True, "audio_language": "en", "audio_content_types": list(AUDIO_CONTENT_TYPES)}
     selected_channel = {"id": None}
     channels = get_channels_info()
     videos_state = {"items": []}
     saved_status_map = {}
     video_list_container = None
     suppress_autosave = {"value": False}
-    ui_refs = {"match_switch": None, "transition_switch": None, "logo_switch": None, "lang_input": None, "process_btn": None, "clear_btn": None, "refresh_channel_display": None, "refresh_overlay": None, "stop_btn": None}
+    ui_refs = {"match_switch": None, "transition_switch": None, "logo_switch": None, "dubbed_switch": None, "description_switch": None, "lang_input": None, "process_btn": None, "clear_btn": None, "refresh_channel_display": None, "refresh_overlay": None, "stop_btn": None}
     folder_selectors = {}
     progress_refs = {}
     processing = {"value": False}
@@ -641,7 +663,7 @@ def create_add_audio_flow_page():
                     entry[field] = it.get(field, "")
                 statuses[it["name"]] = entry
             _replace_status_snapshot(saved_status_map, statuses)
-            return state_manager.save_state("add_audio_flow", {"video_folder": paths_state["video_folder"], "music_folder": paths_state["music_folder"], "output_folder": paths_state["output_folder"], "match_music_by_name": options_state["match_music_by_name"], "loop_transition": options_state["loop_transition"], "channel_logo_enabled": options_state["channel_logo_enabled"], "audio_language": options_state["audio_language"], "selected_channel": selected_channel["id"], "statuses": statuses})
+            return state_manager.save_state("add_audio_flow", {"video_folder": paths_state["video_folder"], "music_folder": paths_state["music_folder"], "output_folder": paths_state["output_folder"], "match_music_by_name": options_state["match_music_by_name"], "loop_transition": options_state["loop_transition"], "channel_logo_enabled": options_state["channel_logo_enabled"], "audio_language": options_state["audio_language"], "audio_content_types": list(enabled_audio_types(options_state)), "selected_channel": selected_channel["id"], "statuses": statuses})
         except Exception as e:
             logger.error(f"Failed to save add_audio_flow state: {e}")
             return False
@@ -657,6 +679,7 @@ def create_add_audio_flow_page():
             options_state["loop_transition"] = bool(state.get("loop_transition", True))
             options_state["channel_logo_enabled"] = bool(state.get("channel_logo_enabled", True))
             options_state["audio_language"] = state.get("audio_language", "en")
+            options_state["audio_content_types"] = list(enabled_audio_types(state))
             selected_channel["id"] = state.get("selected_channel")
             _replace_status_snapshot(saved_status_map, state.get("statuses", {}))
             def update_ui():
@@ -671,6 +694,10 @@ def create_add_audio_flow_page():
                         ui_refs["transition_switch"].value = options_state["loop_transition"]
                     if ui_refs.get("logo_switch"):
                         ui_refs["logo_switch"].value = options_state["channel_logo_enabled"]
+                    selected_types = enabled_audio_types(options_state)
+                    for kind, key in (("dubbed", "dubbed_switch"), ("descriptive", "description_switch")):
+                        if ui_refs.get(key):
+                            ui_refs[key].value = kind in selected_types
                     if ui_refs["lang_input"]:
                         ui_refs["lang_input"].value = options_state["audio_language"]
                     if selected_channel["id"] and ui_refs["refresh_channel_display"]:
@@ -710,7 +737,11 @@ def create_add_audio_flow_page():
                     default = {} if field in ("audio_language_results", "audio_description_results") else ""
                     item[field] = saved.get(field, default)
                 if not _FLOW_RUN_GUARD.locked():
-                    _restore_flow_audio_progress(item, parse_language_codes(options_state["audio_language"]))
+                    _restore_flow_audio_progress(
+                        item,
+                        parse_language_codes(options_state["audio_language"]),
+                        enabled_audio_types(options_state),
+                    )
                 items.append(item)
         if not _replace_video_items_unless_processing(
             videos_state,
@@ -785,7 +816,9 @@ def create_add_audio_flow_page():
                     changed = True
             if not detached_run_active:
                 changed = _restore_flow_audio_progress(
-                    item, parse_language_codes(options_state["audio_language"]),
+                    item,
+                    parse_language_codes(options_state["audio_language"]),
+                    enabled_audio_types(options_state),
                 ) or changed
         if changed:
             refresh_video_list()
@@ -1314,6 +1347,43 @@ def create_add_audio_flow_page():
                 for step_key, step_name, step_fn in STEP_SEQUENCE:
                     if stop_requested["value"] or context.stopped:
                         raise TaskStopped()
+                    enabled_types = run_config.get("audio_content_types", AUDIO_CONTENT_TYPES)
+                    if step_key == "add_audio" and "dubbed" not in enabled_types:
+                        if item["steps"].get(step_key) != "successful":
+                            item["steps"][step_key] = "skipped"
+                            _persist_then_ui(
+                                save_state,
+                                [
+                                    (
+                                        "announce step skip",
+                                        lambda: push_log(
+                                            f"{item['name']} — {step_name}: bỏ qua (đã tắt)",
+                                            "info",
+                                            indent=True,
+                                        ),
+                                    ),
+                                    ("render step skip", refresh_video_list),
+                                ],
+                            )
+                        continue
+                    if step_key == "add_description" and "descriptive" not in enabled_types:
+                        if item["steps"].get(step_key) != "successful":
+                            item["steps"][step_key] = "skipped"
+                            _persist_then_ui(
+                                save_state,
+                                [
+                                    (
+                                        "announce step skip",
+                                        lambda: push_log(
+                                            f"{item['name']} — {step_name}: bỏ qua (đã tắt)",
+                                            "info",
+                                            indent=True,
+                                        ),
+                                    ),
+                                    ("render step skip", refresh_video_list),
+                                ],
+                            )
+                        continue
                     if item["steps"].get(step_key) == "successful":
                         continue
 
@@ -1388,7 +1458,11 @@ def create_add_audio_flow_page():
                             item["name"],
                             exc,
                         )
-                        if step_key == "add_audio" and isinstance(exc, FlowAudioLanguageFailures):
+                        if (
+                            step_key == "add_audio"
+                            and isinstance(exc, FlowAudioLanguageFailures)
+                            and "descriptive" in run_config.get("audio_content_types", AUDIO_CONTENT_TYPES)
+                        ):
                             push_log(
                                 f"{item['name']}: audio thường có ngôn ngữ lỗi — "
                                 "vẫn tiếp tục thêm âm thanh mô tả",
@@ -1569,11 +1643,15 @@ def create_add_audio_flow_page():
             safe_notify(f"Không tạo được folder output: {e}", type="negative")
             return
 
+        audio_types = enabled_audio_types(options_state)
+        if not audio_types:
+            safe_notify("Hãy bật Audio ngôn ngữ hoặc Âm thanh mô tả trước khi chạy.", type="warning")
+            return
         audio_languages = parse_language_codes(options_state.get("audio_language"))
-        if not audio_languages:
+        if "dubbed" in audio_types and not audio_languages:
             safe_notify("Hãy nhập ít nhất một mã ngôn ngữ", type="warning")
             return
-        invalid_languages = invalid_language_codes(audio_languages)
+        invalid_languages = invalid_language_codes(audio_languages) if audio_languages else []
         if invalid_languages:
             safe_notify(
                 f"Mã ngôn ngữ không hợp lệ: {', '.join(invalid_languages)}",
@@ -1581,11 +1659,12 @@ def create_add_audio_flow_page():
             )
             return
         for item in items:
-            _restore_flow_audio_progress(item, audio_languages)
+            _restore_flow_audio_progress(item, audio_languages, audio_types)
+        required_steps = _enabled_flow_step_keys(audio_types)
         pending_items = [
             (idx, it)
             for idx, it in enumerate(items)
-            if not all(it["steps"][k] == "successful" for k, _, _ in STEP_SEQUENCE)
+            if not all(it["steps"][k] == "successful" for k in required_steps)
         ]
         if not pending_items:
             safe_notify("Tất cả video đã hoàn thành. Không có gì để chạy.", type="info")
@@ -1615,6 +1694,7 @@ def create_add_audio_flow_page():
             "channel_logo_enabled": logo_enabled,
             "music_plan": music_plan,
             "audio_languages": audio_languages,
+            "audio_content_types": list(audio_types),
             "overlay_png": (channel_snapshot.overlay_png or "") if logo_enabled else "",
         }
 
@@ -1691,7 +1771,7 @@ def create_add_audio_flow_page():
         done_count = sum(
             1
             for it in items
-            if all(it["steps"][k] == "successful" for k, _, _ in STEP_SEQUENCE)
+            if all(it["steps"][k] == "successful" for k in required_steps)
         )
         if stopped:
             safe_notify(
@@ -1720,6 +1800,7 @@ def create_add_audio_flow_page():
             options_state["match_music_by_name"] = True
             options_state["loop_transition"] = True
             options_state["channel_logo_enabled"] = True
+            options_state["audio_content_types"] = list(AUDIO_CONTENT_TYPES)
             videos_state["items"] = []
             saved_status_map.clear()
             for render in folder_selectors.values():
@@ -1730,6 +1811,9 @@ def create_add_audio_flow_page():
                 ui_refs["transition_switch"].value = True
             if ui_refs.get("logo_switch"):
                 ui_refs["logo_switch"].value = True
+            for key in ("dubbed_switch", "description_switch"):
+                if ui_refs.get(key):
+                    ui_refs[key].value = True
             if ui_refs.get("refresh_overlay"):
                 ui_refs["refresh_overlay"]()
             refresh_video_list()
@@ -1965,6 +2049,39 @@ def create_add_audio_flow_page():
             "Mặc định tắt: lặp như cũ. Bật: chuyển cảnh chồng mờ khoảng 1 giây "
             "tại điểm nối (rút ngắn cho clip ngắn). Không fade đen ở đầu/cuối."
         )
+
+        def change_audio_type(kind, event):
+            selected = list(enabled_audio_types(options_state))
+            if bool(event.value) == (kind in selected):
+                return
+            if configuration_change_blocked():
+                event.sender.value = kind in selected
+                return
+            if event.value:
+                selected.append(kind)
+            else:
+                selected.remove(kind)
+            options_state["audio_content_types"] = [
+                value for value in AUDIO_CONTENT_TYPES if value in selected
+            ]
+            save_state()
+
+        with ui.column().classes("w-full gap-1 mt-2"):
+            ui.label("Loại âm thanh cần xử lý").classes("app-section-title mb-1")
+            with ui.row().classes("gap-4 items-center flex-wrap"):
+                for kind, key, label in (
+                    ("dubbed", "dubbed_switch", "Audio ngôn ngữ"),
+                    ("descriptive", "description_switch", "Âm thanh mô tả"),
+                ):
+                    ui_refs[key] = ui.switch(
+                        label,
+                        value=kind in enabled_audio_types(options_state),
+                        on_change=lambda event, kind=kind: change_audio_type(kind, event),
+                    )
+            ui.label(
+                "Bật một công tắc để chỉ thêm loại đó sau khi upload; "
+                "bật cả hai để thêm audio ngôn ngữ rồi âm thanh mô tả."
+            ).classes("text-label-m text-muted")
 
         def on_lang_change(e=None):
             if configuration_change_blocked():

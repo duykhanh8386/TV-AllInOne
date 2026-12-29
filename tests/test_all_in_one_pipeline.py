@@ -395,6 +395,89 @@ class AllInOnePipelineTests(unittest.TestCase):
             self.assertEqual(item["steps"]["auto_seo"], "skipped")
             self.assertEqual(seo_calls, [])
 
+    def test_add_audio_flow_respects_audio_content_type_toggles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mp3_dir = _setup_mp3_folder(tmp_path, ("Toggle Song.mp3",))
+            src_vids, _ = _setup_source_visual_folders(tmp_path, num_effect_folders=0)
+
+            def make_ctrl(audio_types):
+                calls = {"dubbed": 0, "descriptive": 0}
+
+                def add_audio(**kw):
+                    if kw.get("audio_content_type") == "descriptive":
+                        calls["descriptive"] += 1
+                    else:
+                        calls["dubbed"] += 1
+                    return 200
+
+                ctrl = AllInOnePipelineController(
+                    storage=MemoryStorage(),
+                    reference_factory=lambda: types.SimpleNamespace(
+                        find=lambda *a, **kw: {"video_id": "r1", "title": "T", "description": "D", "thumbnail": "https://i.ytimg.com/vi/r1/hqdefault.jpg"},
+                        close=lambda: None,
+                    ),
+                    image_factory=lambda s: types.SimpleNamespace(
+                        ensure_ready=lambda **kw: True,
+                        generate=lambda ref_p, pr, ref, base, **kw: (Path(base + ".png").write_bytes(b"I"), base + ".png")[1],
+                        close=lambda: None,
+                    ),
+                    compose_video_fn=lambda **kw: (
+                        Path(kw["output_path"]).parent.mkdir(parents=True, exist_ok=True),
+                        Path(kw["output_path"]).write_bytes(b"V"),
+                        {"video_path": str(kw["output_path"])},
+                    )[2],
+                    thumbnail_factory=lambda: types.SimpleNamespace(publish=lambda *a, **kw: None),
+                    upload_module=types.SimpleNamespace(
+                        upload=lambda **kw: {"frontend_upload_id": "f1", "scotty_resource_id": "s1"},
+                        create_video=lambda **kw: "vid_t1",
+                        get_processing_status=lambda cid, vid: VideoProcessingResult(state=VideoProcessingState.PROCESSED),
+                        _get_video_info=lambda **kw: types.SimpleNamespace(id="vid_t1", duration_ms=90000, audio_language="en"),
+                    ),
+                    audio_module=types.SimpleNamespace(add=add_audio, get_original_audio_language=lambda vid, cid: "en"),
+                    list_module=types.SimpleNamespace(list_all_videos=lambda cid, **kw: ([], None)),
+                    channel_lookup=lambda cid: _make_channel(cid),
+                    duration_probe=lambda p: 90.0,
+                    download_ref_fn=lambda url, dst: (Path(dst).write_bytes(b"R"), dst)[1],
+                    normalize_thumb_fn=lambda s, d: (Path(d).write_bytes(b"J"), d)[1],
+                    jpg_to_png_fn=lambda s, d: (Path(d).write_bytes(b"P"), d)[1],
+                    intermittent_audio_fn=lambda **kw: (Path(kw["audio_out"]).write_bytes(b"A"), 90.0)[1],
+                    mux_fn=lambda **kw: Path(kw["video_out"]).write_bytes(b"M"),
+                    multiply_audio_fn=lambda **kw: Path(kw["output_file"]).write_bytes(b"X"),
+                    processing_poll_interval=0.0,
+                )
+                ctrl.change_settings(
+                    channel_id="UC_TEST_CHANNEL_00000001",
+                    mp3_folder=str(mp3_dir),
+                    source_video_folder=str(src_vids),
+                    flow_mode="add_audio_flow",
+                    auto_seo_enabled=False,
+                    audio_content_types=audio_types,
+                )
+                ctrl.scan_mp3_folder()
+                return ctrl, calls
+
+            # 1. Both OFF -> raises ValueError
+            ctrl_empty, _ = make_ctrl([])
+            with self.assertRaisesRegex(ValueError, "Audio ngôn ngữ hoặc Âm thanh mô tả"):
+                ctrl_empty.start("full", wait=True)
+
+            # 2. Only dubbed -> skips add_description
+            ctrl_dub, calls_dub = make_ctrl(["dubbed"])
+            ctrl_dub.start("full", wait=True)
+            item_dub = ctrl_dub.snapshot()["items"][0]
+            self.assertEqual(item_dub["steps"]["add_audio"], "successful")
+            self.assertEqual(item_dub["steps"]["add_description"], "skipped")
+            self.assertEqual(calls_dub, {"dubbed": 1, "descriptive": 0})
+
+            # 3. Only descriptive -> skips add_audio
+            ctrl_desc, calls_desc = make_ctrl(["descriptive"])
+            ctrl_desc.start("full", wait=True)
+            item_desc = ctrl_desc.snapshot()["items"][0]
+            self.assertEqual(item_desc["steps"]["add_audio"], "skipped")
+            self.assertEqual(item_desc["steps"]["add_description"], "successful")
+            self.assertEqual(calls_desc, {"dubbed": 0, "descriptive": 1})
+
     def test_delete_back_flow_runs_with_shift_d_and_stops_without_seo(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -462,7 +545,7 @@ class AllInOnePipelineTests(unittest.TestCase):
     def test_standalone_flows_default_name_match_and_shift_d_true(self):
         add_text = Path("web/components/add_audio_flow.py").read_text(encoding="utf-8")
         del_text = Path("web/components/delete_back_flow.py").read_text(encoding="utf-8")
-        self.assertIn('{"loop_transition": True, "match_music_by_name": True, "channel_logo_enabled": True, "audio_language": "en"}', add_text)
+        self.assertIn('{"loop_transition": True, "match_music_by_name": True, "channel_logo_enabled": True, "audio_language": "en", "audio_content_types": list(AUDIO_CONTENT_TYPES)}', add_text)
         self.assertIn('{"loop_transition": True, "match_music_by_name": True, "channel_logo_enabled": True}', del_text)
 
     def test_long_sanitized_title_and_intermittent_cleanup_and_isolated_stage_no_ref_browser(self):
