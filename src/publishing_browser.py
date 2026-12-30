@@ -26,7 +26,12 @@ from selenium.common.exceptions import (
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
-from src.cookie_utils import capture_driver_cookies_for_storage, inject_cookies_via_cdp, studio_english_cookies
+from src.cookie_utils import (
+    capture_driver_cookies_for_storage,
+    inject_cookies_via_cdp,
+    studio_english_cookies,
+    sync_session_cookies,
+)
 from src.paths import get_data_dir
 from src.publishing_thumbnails import ThumbnailReadback
 from src.task_runtime import TaskStopped, check_stopped, run_owned_process, unregister_driver, wait_interruptibly
@@ -103,6 +108,11 @@ def persist_studio_browser_auth(
             updated = channel_store.update_channel_cookies(
                 clean_channel_id, merged, sapisidhash=sapisidhash
             )
+            if updated:
+                try:
+                    sync_session_cookies(channel_store, source_channel_id=clean_channel_id)
+                except Exception:
+                    pass
         if not token and callable(getattr(driver, "get_log", None)):
             token = get_session_token_from_performance_log(
                 driver, clean_channel_id, timeout=0.0

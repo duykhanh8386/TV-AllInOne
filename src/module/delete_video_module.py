@@ -2,7 +2,7 @@
 import requests
 from loguru import logger
 
-from src.module.base import IModule
+from src.module.base import IModule, serialized_delegation_context
 from src.utils import get_channels_info
 from src.task_runtime import check_stopped, post_with_stop
 from src.youtube_auth import studio_authorization_header
@@ -69,7 +69,9 @@ class DeleteVideoModule(IModule):
                             "externalChannelId": active_channel.id,
                             "roleType": {"channelRoleType": active_channel.role},
                         },
-                        "serializedDelegationContext": "",
+                        "serializedDelegationContext": serialized_delegation_context(
+                            active_channel.id, active_channel.role
+                        ),
                     },
                     "clickTracking": {"visualElement": {"veType": 31_402}},
                     "clientScreenNonce": self.CLIENT_SCREEN_NONCE,

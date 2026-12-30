@@ -1,4 +1,5 @@
 # RECOVERED: depyo output corrected from CPython 3.12 disassembly
+import base64
 import json
 from copy import deepcopy
 import threading
@@ -15,8 +16,32 @@ from src.youtube_auth import (
     sapisid_cookie_fingerprint,
     studio_authorization_header,
 )
-from src.cookie_utils import merge_requests_response_cookies, youtube_cookie_header_string
+from src.cookie_utils import (
+    merge_requests_response_cookies,
+    sync_session_cookies,
+    youtube_cookie_header_string,
+)
 from src.video_publishing import copyright_check_status, restriction_details
+
+
+_ROLE_TYPE_ENUM = {
+    "CREATOR_CHANNEL_ROLE_TYPE_OWNER": 8,
+}
+
+
+def serialized_delegation_context(channel_id: str, role: str = "") -> str:
+    """Encode Base64 protobuf {2: channel_id, 5: {1: role_enum}} expected by Studio."""
+    clean_id = str(channel_id or "").strip()
+    if not clean_id:
+        return ""
+    cid = clean_id.encode("utf-8")
+    if len(cid) > 127:
+        return ""
+    data = b"\x12" + bytes([len(cid)]) + cid
+    role_enum = _ROLE_TYPE_ENUM.get(str(role or "").strip())
+    if role_enum is not None:
+        data += b"\x2a\x02\x08" + bytes([role_enum])
+    return base64.b64encode(data).decode("ascii")
 
 
 class YouTubeRequestError(RuntimeError):
@@ -380,6 +405,10 @@ class IModule(ABC):
                     merged,
                     sapisidhash=generate_sapisidhash(merged),
                 )
+                try:
+                    sync_session_cookies(channel_store, source_channel_id=channel_id)
+                except Exception:
+                    pass
         except Exception as exc:
             logger.debug(
                 "Could not absorb rotated Studio cookies for {}: {}",
@@ -528,7 +557,7 @@ class IModule(ABC):
     "thumbnailEditorState": {"all": True}, "videoResolutions": {"all": True}, "scheduledPublishingDetails": {"all": True},
 
     "visibility": {"all": True},
-    "privateShare": {"all": True}, "sponsorsOnly": {"all": True}, "unlistedExpired": True, "videoTrailers": {"all": True}, "remix": {"isSource": True}, "isPaygated": True}, "context": {"client": {"clientName": 62, "clientVersion": "1.20250910.04.01", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 2560, "screenHeightPoints": 578, "screenPixelDensity": 2, "screenDensityFloat": 1.5}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": "AQH2GtwBdPiAGJ2T8rGKWNAiZQVd_vf3vyyp2_FoLHT9dGCNih8CNaBwmazsAHXcXYwinRh-c35GmB1fvnAapWD1jXwQpZnFLpu81NzfUTeuNdFMKSTZfCxbEJYI", "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": active_channel.delegated_session_id, "delegationContext": {"externalChannelId": active_channel.id, "roleType": {"channelRoleType": active_channel.role}}, "serializedDelegationContext": ""}, "clickTracking": {"visualElement": {"veType": 31_402}}, "clientScreenNonce": "qplwEzmZ-f8Ac7kX"}}
+    "privateShare": {"all": True}, "sponsorsOnly": {"all": True}, "unlistedExpired": True, "videoTrailers": {"all": True}, "remix": {"isSource": True}, "isPaygated": True}, "context": {"client": {"clientName": 62, "clientVersion": "1.20250910.04.01", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 2560, "screenHeightPoints": 578, "screenPixelDensity": 2, "screenDensityFloat": 1.5}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": "AQH2GtwBdPiAGJ2T8rGKWNAiZQVd_vf3vyyp2_FoLHT9dGCNih8CNaBwmazsAHXcXYwinRh-c35GmB1fvnAapWD1jXwQpZnFLpu81NzfUTeuNdFMKSTZfCxbEJYI", "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": active_channel.delegated_session_id, "delegationContext": {"externalChannelId": active_channel.id, "roleType": {"channelRoleType": active_channel.role}}, "serializedDelegationContext": serialized_delegation_context(active_channel.id, active_channel.role)}, "clickTracking": {"visualElement": {"veType": 31_402}}, "clientScreenNonce": "qplwEzmZ-f8Ac7kX"}}
             headers = {"origin": "https://studio.youtube.com", "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "cookie": cookie_string, "content-type": "application/json", "authorization": studio_authorization_header(active_channel.cookies)}
             url = "https://studio.youtube.com/youtubei/v1/creator/list_creator_videos?alt=json"
             return url, headers, payload
@@ -557,7 +586,7 @@ class IModule(ABC):
         url = "https://studio.youtube.com/youtubei/v1/creator/get_creator_videos?alt=json"
         headers = {"origin": "https://studio.youtube.com", "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "cookie": cookie_string, "content-type": "application/json", "authorization": studio_authorization_header(channel_info.cookies)}
 
-        payload = {"context": {"client": {"clientName": 62, "clientVersion": "1.20250905.02.00", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 2560, "screenHeightPoints": 544, "screenPixelDensity": 2, "screenDensityFloat": 1.5}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": "AWSNWa2q-ubSn35ywNe6Myhvveym5w_4-S_D3p_lk689PZciFEJrTquCWvtc1PgiFObkpeU638J5M3CTcvCmegVUfkseMdAJaVgmOWE_S5SHQpzuXaZu1I7szwPPUQ==", "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": channel_info.delegated_session_id, "delegationContext": {"externalChannelId": channel_info.id, "roleType": {"channelRoleType": channel_info.role}}, "serializedDelegationContext": ""}, "clickTracking": {"visualElement": {"veType": 74_615}}, "clientScreenNonce": "rQg33g-jDrOyosOi"}, "failOnError": bool(fail_on_error), "videoIds": list(video_ids), "mask": {"channelId": True, "downloadUrl": True, "origin": True, "premiere": {"all": True},
+        payload = {"context": {"client": {"clientName": 62, "clientVersion": "1.20250905.02.00", "hl": "vi", "gl": "VN", "experimentsToken": "", "utcOffsetMinutes": 420, "userInterfaceTheme": "USER_INTERFACE_THEME_DARK", "screenWidthPoints": 2560, "screenHeightPoints": 544, "screenPixelDensity": 2, "screenDensityFloat": 1.5}, "request": {"returnLogEntry": True, "internalExperimentFlags": [], "eats": "AWSNWa2q-ubSn35ywNe6Myhvveym5w_4-S_D3p_lk689PZciFEJrTquCWvtc1PgiFObkpeU638J5M3CTcvCmegVUfkseMdAJaVgmOWE_S5SHQpzuXaZu1I7szwPPUQ==", "sessionInfo": {"token": session_token}, "consistencyTokenJars": []}, "user": {"onBehalfOfUser": channel_info.delegated_session_id, "delegationContext": {"externalChannelId": channel_info.id, "roleType": {"channelRoleType": channel_info.role}}, "serializedDelegationContext": serialized_delegation_context(channel_info.id, channel_info.role)}, "clickTracking": {"visualElement": {"veType": 74_615}}, "clientScreenNonce": "rQg33g-jDrOyosOi"}, "failOnError": bool(fail_on_error), "videoIds": list(video_ids), "mask": {"channelId": True, "downloadUrl": True, "origin": True, "premiere": {"all": True},
 
     "privacy": True, "videoId": True, "title": True, "titleDetails": {"all": True},
 
@@ -650,6 +679,63 @@ class IModule(ABC):
         return videos
 
         cookie = None
+    @classmethod
+    def _reload_stored_channel_auth(cls, channel_info) -> None:
+        """Refresh *channel_info* cookies/auth fields from SQLite if a sibling rotated them."""
+        if channel_info is None:
+            return
+        channel_id = str(getattr(channel_info, "id", "") or "").strip()
+        if not channel_id:
+            return
+        try:
+            from src.channel_store import channel_store
+
+            if not channel_store.is_initialized():
+                return
+            rec = channel_store.get_channel(channel_id)
+            if not isinstance(rec, dict):
+                return
+            stored_cookies = rec.get("cookies") or []
+            if stored_cookies:
+                try:
+                    channel_info.cookies = stored_cookies
+                except (AttributeError, TypeError):
+                    pass
+            stored_token = str(rec.get("session_token") or "").strip()
+            try:
+                stored_ts = int(rec.get("session_token_updated_at") or 0)
+            except (TypeError, ValueError):
+                stored_ts = 0
+            if (
+                stored_token
+                and stored_ts > 0
+                and (time.time() - stored_ts) < cls._SESSION_TOKEN_TTL_SECONDS
+                and not cls._is_rejected_session_token(channel_id, stored_token)
+            ):
+                try:
+                    cur_ts = int(getattr(channel_info, "session_token_updated_at", 0) or 0)
+                except (TypeError, ValueError):
+                    cur_ts = 0
+                if not str(getattr(channel_info, "session_token", "") or "").strip() or stored_ts >= cur_ts:
+                    try:
+                        channel_info.session_token = stored_token
+                        channel_info.session_token_updated_at = stored_ts
+                    except (AttributeError, TypeError):
+                        pass
+            for field in ("challenge", "botguardResponse", "delegated_session_id", "role"):
+                val = rec.get(field)
+                if val and not getattr(channel_info, field, None):
+                    try:
+                        setattr(channel_info, field, val)
+                    except (AttributeError, TypeError):
+                        pass
+        except Exception as exc:
+            logger.debug(
+                "Could not reload stored channel auth for {}: {}",
+                channel_id,
+                exc,
+            )
+
     def _current_studio_context(self, channel, token, *, base_context=None):
         context = deepcopy(base_context) if base_context is not None else self._build_context(
             channel.id, channel.role, channel.delegated_session_id, extra_request_fields={"sessionInfo":{"token":token}})
@@ -664,13 +750,23 @@ class IModule(ABC):
                                  else deepcopy(captured[name]))
         if isinstance(captured.get("request"), dict):
             context["request"] = deepcopy(captured["request"])
+        user_block = context.setdefault("user", {})
+        if not user_block.get("serializedDelegationContext"):
+            user_block["serializedDelegationContext"] = serialized_delegation_context(
+                channel.id, channel.role
+            )
         context.setdefault("request", {}).pop("reauthRequestInfo", None)
         context["request"]["sessionInfo"] = {"token":token}
         return context
 
-    def _build_context(self, channel_id: str, role: str, delegated_session_id: str, *, client_version: str="1.20260311.03.00", hl: str="en", theme: str="USER_INTERFACE_THEME_DARK", screen_width: int=1920, screen_height: int=945, include_on_behalf_of_user: bool=True, extra_request_fields: dict | None=None) -> dict:
+    def _build_context(self, channel_id: str, role: str, delegated_session_id: str, *, client_version: str="1.20260311.03.00", hl: str="en", theme: str="USER_INTERFACE_THEME_DARK", screen_width: int=1920, screen_height: int=945, include_on_behalf_of_user: bool=True, extra_request_fields: dict | None=None, serialized_role: str | None=None) -> dict:
         """Build the standard YouTube Studio API context payload."""
-        user_block = {"delegationContext": {"externalChannelId": channel_id, "roleType": {"channelRoleType": role}}, "serializedDelegationContext": ""}
+        user_block = {
+            "delegationContext": {"externalChannelId": channel_id, "roleType": {"channelRoleType": role}},
+            "serializedDelegationContext": serialized_delegation_context(
+                channel_id, role if serialized_role is None else serialized_role
+            ),
+        }
         if include_on_behalf_of_user:
             user_block["onBehalfOfUser"] = delegated_session_id
         request_block = {"returnLogEntry": True, "internalExperimentFlags": [], "eats": self.EATS, "consistencyTokenJars": []}
@@ -707,6 +803,7 @@ class IModule(ABC):
             # Several upload workers often request a token at the same time.
             # Re-check after acquiring the per-channel lock to avoid a request
             # stampede against att/esr.
+            self._reload_stored_channel_auth(channel_info)
             cached_token = self._cached_session_token(original_cache_key)
             if cached_token:
                 return cached_token
@@ -747,6 +844,8 @@ class IModule(ABC):
                         )
                         if remaining > 0:
                             wait_interruptibly(remaining)
+                # Pick up any cookie rotation synced by the previous sibling channel.
+                self._reload_stored_channel_auth(channel_info)
                 try:
                     return self._mint_session_token(
                         channel_info, original_cache_key=original_cache_key
@@ -791,6 +890,11 @@ class IModule(ABC):
                     context["request"] = deepcopy(captured["request"])
                     context["request"].pop("sessionInfo", None)
                     context["request"].pop("reauthRequestInfo", None)
+            user_block = context.setdefault("user", {})
+            if not user_block.get("serializedDelegationContext"):
+                user_block["serializedDelegationContext"] = serialized_delegation_context(
+                    channel_id, role
+                )
             return context
 
         def authenticated_headers() -> dict:

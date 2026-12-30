@@ -9,6 +9,20 @@ import requests
 from loguru import logger
 
 
+SESSION_COOKIE_NAMES = (
+    "SID",
+    "SAPISID",
+    "__Secure-3PSID",
+    "__Secure-1PSID",
+    "__Secure-3PAPISID",
+)
+ROTATING_COOKIE_NAMES = (
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+    "__Secure-1PSIDRTS",
+    "__Secure-3PSIDRTS",
+)
+
 _SAMESITE_SELENIUM_TO_STORAGE = {
     "Lax": "lax",
     "Strict": "strict",
@@ -124,6 +138,157 @@ def merge_cookies_for_storage(existing_cookies: list, fresh_cookies: list) -> li
     return merged
 
 
+def merge_cookies(stored: list, fresh: list) -> list:
+    """Alias matching TV Automation's cookie merge helper."""
+    return merge_cookies_for_storage(stored, fresh)
+
+
+def has_session_cookies(cookies: list | None) -> bool:
+    """Return True if cookies contain at least one YouTube-scoped Google session cookie."""
+    names = set(SESSION_COOKIE_NAMES)
+    for cookie in cookies or ():
+        if not isinstance(cookie, dict):
+            continue
+        domain = str(cookie.get("domain") or "").strip().lstrip(".").casefold()
+        if not _is_youtube_cookie_domain(domain):
+            continue
+        if str(cookie.get("name") or "") in names and str(cookie.get("value") or ""):
+            return True
+    return False
+
+
+def is_device_bound(cookies: list | None) -> bool:
+    """Return True when Google attached Device Bound Session Credentials (*PSIDRTS)."""
+    for cookie in cookies or ():
+        if not isinstance(cookie, dict):
+            continue
+        name = str(cookie.get("name") or "")
+        if name.endswith("PSIDRTS") and str(cookie.get("value") or ""):
+            return True
+    return False
+
+
+def cookie_value(cookies: list | None, name: str) -> str:
+    """Return YouTube-scoped cookie value for *name* (preferring studio.youtube.com)."""
+    target = str(name or "")
+    if not target:
+        return ""
+    best_value = ""
+    best_priority = -1
+    for cookie in cookies or ():
+        if not isinstance(cookie, dict):
+            continue
+        if str(cookie.get("name") or "") != target:
+            continue
+        domain = str(cookie.get("domain") or "").strip().lstrip(".").casefold()
+        if not _is_youtube_cookie_domain(domain):
+            continue
+        value = str(cookie.get("value") or "")
+        if not value:
+            continue
+        priority = 2 if domain == "studio.youtube.com" else 1
+        if priority >= best_priority:
+            best_priority = priority
+            best_value = value
+    return best_value
+
+
+def sapisid_of(cookies: list | None) -> str:
+    """Return YouTube-scoped SAPISID, falling back to __Secure-3PAPISID / __Secure-1PAPISID."""
+    return (
+        cookie_value(cookies, "SAPISID")
+        or cookie_value(cookies, "__Secure-3PAPISID")
+        or cookie_value(cookies, "__Secure-1PAPISID")
+    )
+
+
+def _rotated_at(cookies: list | None) -> float:
+    """Rank cookie sets of the same session by latest expiry on rotating cookies."""
+    newest = 0.0
+    names = set(ROTATING_COOKIE_NAMES)
+    for cookie in cookies or ():
+        if not isinstance(cookie, dict):
+            continue
+        domain = str(cookie.get("domain") or "").strip().lstrip(".").casefold()
+        if not _is_youtube_cookie_domain(domain):
+            continue
+        if str(cookie.get("name") or "") not in names:
+            continue
+        raw = cookie.get("expirationDate")
+        if raw is None:
+            raw = cookie.get("expiry")
+        if raw is None:
+            continue
+        try:
+            newest = max(newest, float(raw))
+        except (TypeError, ValueError):
+            continue
+    return newest
+
+
+def sync_session_cookies(store, *, source_channel_id: str = "") -> int:
+    """Copy newest rotated cookies to sibling channels sharing the same Google SID."""
+    if store is None:
+        return 0
+    list_channels = getattr(store, "list_channels", None)
+    set_cookies = getattr(store, "set_cookies", None)
+    if not callable(list_channels) or not callable(set_cookies):
+        return 0
+    rows = list_channels()
+    if not isinstance(rows, list):
+        return 0
+
+    sessions: dict[str, list[dict]] = {}
+    for rec in rows:
+        if not isinstance(rec, dict) or not rec.get("id"):
+            continue
+        cookies = rec.get("cookies") or []
+        sid = cookie_value(cookies, "SID") or cookie_value(cookies, "__Secure-3PSID")
+        if not sid:
+            continue
+        sessions.setdefault(sid, []).append(rec)
+
+    clean_source = str(source_channel_id or "").strip()
+    updated = 0
+    for records in sessions.values():
+        if len(records) < 2:
+            continue
+        max_rot = max(_rotated_at(r.get("cookies") or []) for r in records)
+        if max_rot > 0.0:
+            newest = max(
+                records,
+                key=lambda r: (
+                    _rotated_at(r.get("cookies") or []),
+                    1 if str(r.get("id") or "") == clean_source else 0,
+                ),
+            )
+        elif clean_source:
+            matches = [
+                r
+                for r in records
+                if str(r.get("id") or "") == clean_source
+                and has_session_cookies(r.get("cookies") or [])
+            ]
+            if not matches:
+                continue
+            newest = matches[0]
+        else:
+            continue
+
+        newest_id = str(newest.get("id") or "")
+        newest_cookies = newest.get("cookies") or []
+        for rec in records:
+            rec_id = str(rec.get("id") or "")
+            if not rec_id or rec_id == newest_id:
+                continue
+            base = merge_cookies_for_storage(rec.get("cookies") or [], [])
+            merged = merge_cookies_for_storage(base, newest_cookies)
+            if merged != base and has_session_cookies(merged):
+                if set_cookies(rec_id, merged):
+                    updated += 1
+    return updated
+
+
 def capture_driver_cookies_for_storage(driver, existing_cookies: list | None = None) -> list:
     """Capture YouTube-scoped cookies from Chrome via get_cookies() and merge with existing."""
     raw_fresh: list = []
@@ -146,7 +311,7 @@ def youtube_cookie_header_string(cookies: list | None) -> str:
         value = cookie.get("value")
         if not name or value is None:
             continue
-        priority = 2 if domain == "studio.youtube.com" else (1 if domain == "youtube.com" or domain.endswith(".youtube.com") else 1)
+        priority = 2 if domain == "studio.youtube.com" else 1
         prev = selected.get(name)
         if prev is None or priority >= prev[0]:
             selected[name] = (priority, str(value))
@@ -183,7 +348,7 @@ def merge_requests_response_cookies(existing_cookies: list, response) -> list | 
     merged = merge_cookies_for_storage(base, fresh)
     if merged == base:
         return None
-    if not any(c.get("name") == "SAPISID" and c.get("value") for c in merged):
+    if not sapisid_of(merged):
         return None
     return merged
 

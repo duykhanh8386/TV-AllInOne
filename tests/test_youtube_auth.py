@@ -1159,5 +1159,311 @@ class CookiePersistenceHardeningTests(unittest.TestCase):
         self.assertEqual(token, "buffered-live-tok")
 
 
+class SessionRetentionAndSyncTests(unittest.TestCase):
+    def test_create_driver_disables_device_bound_session_features(self):
+        from src.utils import DEVICE_BOUND_SESSION_FEATURES, create_driver
+
+        captured = {}
+
+        def fake_chrome(*args, options=None, **kwargs):
+            captured["args"] = list(options.arguments) if options is not None else []
+            return Mock()
+
+        with (
+            patch("src.utils._bundled_chromedriver", return_value=None),
+            patch("src.utils.webdriver.Chrome", side_effect=fake_chrome),
+            patch("src.utils.register_driver", side_effect=lambda d: d),
+        ):
+            create_driver()
+
+        flag = f"--disable-features={DEVICE_BOUND_SESSION_FEATURES}"
+        self.assertIn(flag, captured["args"])
+        self.assertIn("DeviceBoundSessions", DEVICE_BOUND_SESSION_FEATURES)
+        self.assertIn("EnableBoundSessionCredentials", DEVICE_BOUND_SESSION_FEATURES)
+        self.assertIn("DeviceBoundSessionsFederatedRegistration", DEVICE_BOUND_SESSION_FEATURES)
+
+    def test_cookie_helpers_and_sync_session_cookies_across_sibling_channels(self):
+        import tempfile
+        from pathlib import Path
+        from src.channel_store import ChannelStore
+        from src.cookie_utils import (
+            has_session_cookies,
+            is_device_bound,
+            sapisid_of,
+            sync_session_cookies,
+        )
+
+        # __Secure-3PAPISID fallback works for both sapisid_of and generate_sapisidhash
+        fallback_cookies = [
+            {"name": "__Secure-3PAPISID", "value": "alt-sap", "domain": ".youtube.com", "path": "/"}
+        ]
+        self.assertEqual(sapisid_of(fallback_cookies), "alt-sap")
+        self.assertTrue(generate_sapisidhash(fallback_cookies, timestamp=100).startswith("100_"))
+        self.assertTrue(has_session_cookies(fallback_cookies))
+        self.assertFalse(has_session_cookies([{"name": "PREF", "value": "hl=en", "domain": ".youtube.com"}]))
+        self.assertFalse(has_session_cookies([{"name": "SID", "value": "g-sid", "domain": ".google.com"}]))
+
+        # DBSC detection
+        self.assertTrue(is_device_bound([{"name": "__Secure-1PSIDRTS", "value": "rts"}]))
+        self.assertTrue(is_device_bound([{"name": "__Secure-3PSIDRTS", "value": "rts"}]))
+        self.assertFalse(is_device_bound([{"name": "__Secure-1PSIDTS", "value": "ts"}]))
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ChannelStore(Path(directory) / "channels.db")
+            try:
+                store.init_db()
+                store.upsert_channel({
+                    "id": "UC_SIB_1",
+                    "name": "Sibling 1",
+                    "delegated_session_id": "del-1",
+                    "challenge": "ch-1",
+                    "botguardResponse": "bg-1",
+                    "session_token": "tok-1",
+                    "session_token_updated_at": 1700000001,
+                    "cookies": [
+                        {"name": "SID", "value": "shared-sid", "domain": ".youtube.com", "path": "/"},
+                        {"name": "SAPISID", "value": "shared-sap", "domain": ".youtube.com", "path": "/"},
+                        {"name": "__Secure-1PSIDTS", "value": "old-ts", "domain": ".youtube.com", "path": "/", "expirationDate": 1800000000.0},
+                    ],
+                })
+                store.upsert_channel({
+                    "id": "UC_SIB_2",
+                    "name": "Sibling 2",
+                    "delegated_session_id": "del-2",
+                    "challenge": "ch-2",
+                    "botguardResponse": "bg-2",
+                    "session_token": "tok-2",
+                    "session_token_updated_at": 1700000002,
+                    "cookies": [
+                        {"name": "SID", "value": "shared-sid", "domain": ".youtube.com", "path": "/"},
+                        {"name": "SAPISID", "value": "shared-sap", "domain": ".youtube.com", "path": "/"},
+                        {"name": "__Secure-1PSIDTS", "value": "rotated-ts", "domain": ".youtube.com", "path": "/", "expirationDate": 1900000000.0},
+                    ],
+                })
+                store.upsert_channel({
+                    "id": "UC_OTHER",
+                    "name": "Other Account",
+                    "cookies": [
+                        {"name": "SID", "value": "other-sid", "domain": ".youtube.com", "path": "/"},
+                        {"name": "SAPISID", "value": "other-sap", "domain": ".youtube.com", "path": "/"},
+                        {"name": "__Secure-1PSIDTS", "value": "other-ts", "domain": ".youtube.com", "path": "/", "expirationDate": 1700000000.0},
+                    ],
+                })
+                before_updated_at = store.conn.execute(
+                    "SELECT updated_at FROM channels WHERE id='UC_SIB_1'"
+                ).fetchone()["updated_at"]
+
+                updated = sync_session_cookies(store, source_channel_id="UC_SIB_2")
+                self.assertEqual(updated, 1)
+
+                sib1 = store.get_channel("UC_SIB_1")
+                sib1_cookies = {c["name"]: c["value"] for c in sib1["cookies"]}
+                self.assertEqual(sib1_cookies["__Secure-1PSIDTS"], "rotated-ts")
+                self.assertEqual(sib1["session_token"], "tok-1")
+                self.assertEqual(sib1["challenge"], "ch-1")
+                self.assertEqual(sib1["delegated_session_id"], "del-1")
+                after_updated_at = store.conn.execute(
+                    "SELECT updated_at FROM channels WHERE id='UC_SIB_1'"
+                ).fetchone()["updated_at"]
+                self.assertEqual(before_updated_at, after_updated_at)
+
+                other = store.get_channel("UC_OTHER")
+                other_cookies = {c["name"]: c["value"] for c in other["cookies"]}
+                self.assertEqual(other_cookies["__Secure-1PSIDTS"], "other-ts")
+            finally:
+                store.conn.close()
+
+    def test_session_keeper_adopt_borrow_renew_and_refresh_reuses_kept_driver(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from src.channel_refresh import refresh_challenge_and_botguard
+        from src.channel_store import ChannelStore
+        from src.session_keeper import SessionKeeper
+
+        cookies_v1 = [
+            {"name": "SID", "value": "sid-k", "domain": ".youtube.com", "path": "/"},
+            {"name": "SAPISID", "value": "sap-k", "domain": ".youtube.com", "path": "/"},
+            {"name": "__Secure-1PSIDTS", "value": "ts-v1", "domain": ".youtube.com", "path": "/", "expirationDate": 1800000000.0},
+            {"name": "__Secure-1PSIDRTS", "value": "rts-1", "domain": ".youtube.com", "path": "/"},
+        ]
+        cookies_v2 = [
+            {"name": "SID", "value": "sid-k", "domain": ".youtube.com", "path": "/"},
+            {"name": "SAPISID", "value": "sap-k", "domain": ".youtube.com", "path": "/"},
+            {"name": "__Secure-1PSIDTS", "value": "ts-v2", "domain": ".youtube.com", "path": "/", "expirationDate": 1900000000.0},
+            {"name": "__Secure-1PSIDRTS", "value": "rts-2", "domain": ".youtube.com", "path": "/"},
+        ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ChannelStore(Path(directory) / "channels.db")
+            keeper = SessionKeeper(store)
+            try:
+                store.init_db()
+                store.upsert_channel({"id": "UC_K1", "name": "K1", "cookies": cookies_v1, "role": "CREATOR_CHANNEL_ROLE_TYPE_OWNER"})
+                store.upsert_channel({"id": "UC_K2", "name": "K2", "cookies": cookies_v1, "role": "CREATOR_CHANNEL_ROLE_TYPE_OWNER"})
+
+                driver = Mock()
+                driver.current_url = "https://studio.youtube.com/channel/UC_K1/analytics/tab-overview/period-default"
+                driver.get_cookies.return_value = cookies_v2
+
+                with patch("src.session_keeper.unregister_driver") as unreg:
+                    adopted = keeper.adopt("User@Example.com", driver, ["UC_K1", "UC_K2"], cookies_v1)
+                self.assertTrue(adopted)
+                unreg.assert_called_once_with(driver)
+                driver.set_window_position.assert_called_once_with(-32000, -32000)
+
+                # _visit renews and propagates cookies to both sibling channels
+                with patch("src.session_keeper.time.sleep"):
+                    session = keeper._sessions["user@example.com"]
+                    keeper._visit(session)
+                self.assertEqual(
+                    {c["name"]: c["value"] for c in store.get_channel("UC_K2")["cookies"]}["__Secure-1PSIDTS"],
+                    "ts-v2",
+                )
+
+                # refresh_challenge_and_botguard borrows kept Chrome and does NOT quit it
+                driver.reset_mock()
+                driver.current_url = "https://studio.youtube.com/channel/UC_K1/analytics/tab-overview/period-default"
+                driver.get_cookies.return_value = cookies_v2
+                payload = json.dumps({
+                    "challenge": "kept-ch",
+                    "botguardResponse": "kept-bg",
+                    "context": {
+                        "client": {"clientVersion": "fresh"},
+                        "user": {
+                            "onBehalfOfUser": "del-k",
+                            "delegationContext": {
+                                "externalChannelId": "UC_K1",
+                                "roleType": {"channelRoleType": "CREATOR_CHANNEL_ROLE_TYPE_OWNER"},
+                            },
+                        },
+                    },
+                })
+                with (
+                    patch("src.channel_refresh.session_keeper", keeper),
+                    patch("src.channel_refresh.channel_store", store),
+                    patch("src.channel_refresh.create_driver") as create_drv,
+                    patch("src.channel_refresh.inject_cookies_via_cdp") as inject_cdp,
+                    patch("src.channel_refresh.get_request_payload_from_performance_log", return_value=payload),
+                ):
+                    result = refresh_challenge_and_botguard("UC_K1")
+
+                self.assertEqual(result["challenge"], "kept-ch")
+                create_drv.assert_not_called()
+                inject_cdp.assert_not_called()
+                driver.quit.assert_not_called()
+            finally:
+                keeper.close()
+                store.conn.close()
+
+    def test_serialized_delegation_context_and_browser_capture_preservation(self):
+        import base64
+        from src.module.base import IModule, serialized_delegation_context
+
+        encoded = serialized_delegation_context("UC_OWNER_1", "CREATOR_CHANNEL_ROLE_TYPE_OWNER")
+        raw = base64.b64decode(encoded)
+        self.assertEqual(raw, b"\x12\x0aUC_OWNER_1\x2a\x02\x08\x08")
+
+        module = IModule()
+        ctx = module._build_context("UC_OWNER_1", "CREATOR_CHANNEL_ROLE_TYPE_OWNER", "del-1")
+        self.assertEqual(ctx["user"]["serializedDelegationContext"], encoded)
+
+        # Captured non-empty serializedDelegationContext is preserved verbatim
+        ch_with_captured = SimpleNamespace(
+            id="UC_OWNER_1",
+            role="CREATOR_CHANNEL_ROLE_TYPE_OWNER",
+            delegated_session_id="del-1",
+            studio_context={
+                "user": {
+                    "onBehalfOfUser": "del-1",
+                    "serializedDelegationContext": "browser-serialized-value",
+                    "delegationContext": {
+                        "externalChannelId": "UC_OWNER_1",
+                        "roleType": {"channelRoleType": "CREATOR_CHANNEL_ROLE_TYPE_OWNER"},
+                    },
+                }
+            },
+        )
+        cur = module._current_studio_context(ch_with_captured, "tok-1")
+        self.assertEqual(cur["user"]["serializedDelegationContext"], "browser-serialized-value")
+
+        # Empty captured serializedDelegationContext falls back to protobuf encoding
+        ch_with_empty = SimpleNamespace(
+            id="UC_OWNER_1",
+            role="CREATOR_CHANNEL_ROLE_TYPE_OWNER",
+            delegated_session_id="del-1",
+            studio_context={
+                "user": {
+                    "onBehalfOfUser": "del-1",
+                    "serializedDelegationContext": "",
+                    "delegationContext": {
+                        "externalChannelId": "UC_OWNER_1",
+                        "roleType": {"channelRoleType": "CREATOR_CHANNEL_ROLE_TYPE_OWNER"},
+                    },
+                }
+            },
+        )
+        cur_empty = module._current_studio_context(ch_with_empty, "tok-1")
+        self.assertEqual(cur_empty["user"]["serializedDelegationContext"], encoded)
+
+    def test_sibling_channel_reloads_rotated_cookies_after_account_lock(self):
+        import tempfile
+        from pathlib import Path
+        from src.channel_store import ChannelStore
+
+        channel_id = "UC_RELOAD_LOCK"
+        self.addCleanup(IModule.invalidate_session_token_cache, channel_id)
+        module = IModule()
+        with tempfile.TemporaryDirectory() as directory:
+            store = ChannelStore(Path(directory) / "channels.db")
+            try:
+                store.init_db()
+                store.upsert_channel({
+                    "id": channel_id,
+                    "name": "Lock Reload",
+                    "cookies": [
+                        {"name": "SAPISID", "value": "sap-val", "domain": ".youtube.com", "path": "/"},
+                        {"name": "__Secure-1PSIDTS", "value": "rotated-after-lock", "domain": ".youtube.com", "path": "/"},
+                    ],
+                })
+                stale_channel = SimpleNamespace(
+                    id=channel_id,
+                    role="CREATOR_CHANNEL_ROLE_TYPE_OWNER",
+                    delegated_session_id="del-1",
+                    challenge="ch-1",
+                    botguardResponse="bg-1",
+                    cookies=[
+                        {"name": "SAPISID", "value": "sap-val", "domain": ".youtube.com", "path": "/"},
+                        {"name": "__Secure-1PSIDTS", "value": "stale-before-lock", "domain": ".youtube.com", "path": "/"},
+                    ],
+                    cookie_string=lambda: "; ".join(
+                        f"{c['name']}={c['value']}" for c in stale_channel.cookies
+                    ),
+                    studio_context={},
+                    session_token="",
+                    session_token_updated_at=0,
+                )
+                seen_cookies = []
+
+                def fake_post(url, headers=None, **_kwargs):
+                    seen_cookies.append(headers.get("cookie", ""))
+                    if "/att/esr" in url:
+                        return SimpleNamespace(status_code=200, json=lambda: {"ctx": "att"})
+                    if "get_web_reauth_url" in url:
+                        return SimpleNamespace(status_code=200, json=lambda: {"encodedReauthProofToken": "p", "sessionRiskCtx": "r"})
+                    return SimpleNamespace(status_code=200, json=lambda: {"sessionToken": "tok-lock"})
+
+                with (
+                    patch("src.channel_store.channel_store", store),
+                    patch("src.module.base.post_with_stop", side_effect=fake_post),
+                ):
+                    token = module._get_session_token(stale_channel)
+
+                self.assertEqual(token, "tok-lock")
+                self.assertTrue(all("rotated-after-lock" in c for c in seen_cookies))
+            finally:
+                store.conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

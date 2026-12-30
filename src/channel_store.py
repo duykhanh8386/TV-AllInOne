@@ -22,8 +22,12 @@ def _default_db_path() -> Path:
 
 def _connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        pass
     return conn
 
 
@@ -239,6 +243,17 @@ class ChannelStore:
     def clear_session_token(self, channel_id: str) -> None:
         """Remove a stored Studio session token without touching other fields."""
         self.set_session_token(channel_id, "")
+
+    def set_cookies(self, channel_id: str, cookies: list) -> bool:
+        """Update only stored cookies without touching updated_at or other metadata."""
+        sapisidhash = ""
+        try:
+            from src.youtube_auth import generate_sapisidhash
+
+            sapisidhash = generate_sapisidhash(cookies)
+        except Exception:
+            sapisidhash = ""
+        return self.update_channel_cookies(channel_id, cookies, sapisidhash=sapisidhash)
 
     def update_channel_cookies(
         self,

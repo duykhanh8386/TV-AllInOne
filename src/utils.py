@@ -927,9 +927,17 @@ def _valid_webdriver_executable(driver_path: str | Path) -> Path:
 
 
 pass
+DEVICE_BOUND_SESSION_FEATURES = (
+    "DeviceBoundSessions,"
+    "EnableBoundSessionCredentials,"
+    "DeviceBoundSessionsFederatedRegistration"
+)
+
+
 def create_driver(enable_performance_log: bool = False, *, start_offscreen: bool = False, user_data_dir: str | Path | None = None):
     options = webdriver.ChromeOptions()
     options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument(f"--disable-features={DEVICE_BOUND_SESSION_FEATURES}")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
     options.add_argument("--log-level=3")
