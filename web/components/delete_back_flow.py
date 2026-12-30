@@ -39,7 +39,7 @@ ORIGINAL_AUDIO_RENDER_MODE = "original_music_named_v2"
 _DELETE_LOG_FILENAME = "deleted_back_videos.csv"
 MAX_ACTIVE_VIDEOS = 5
 MAX_FFMPEG_JOBS = 5
-MAX_UPLOAD_JOBS = 5
+MAX_UPLOAD_JOBS = 2
 MAX_WAIT_JOBS = 5
 MAX_DELETE_JOBS = 5
 COPYRIGHT_WAIT_TIMEOUT_SECONDS = 1800
@@ -730,9 +730,12 @@ def create_delete_back_flow_page():
         elif state_sync_timer["observed_active_run"]:
             deactivate_state_sync_timer()
 
-    def step_badge(status: str):
+    def step_badge(status: str, error_text: str = ""):
         icon, color, label = STEP_STYLE.get(status, STEP_STYLE["pending"])
-        with ui.row().classes(f"app-step-chip app-step-chip--{status} items-center justify-center gap-1 flex-nowrap"):
+        row = ui.row().classes(f"app-step-chip app-step-chip--{status} items-center justify-center gap-1 flex-nowrap")
+        if error_text and status in ("error", "unsuccessful"):
+            row.tooltip(error_text)
+        with row:
             ui.icon(icon).classes(f"text-sm shrink-0 {color}")
             ui.label(label).classes(f"text-xs font-medium whitespace-nowrap {color}")
 
@@ -801,14 +804,15 @@ def create_delete_back_flow_page():
                         "w-2/12 truncate text-label-m text-subtitle"
                     ).tooltip(music_name)
 
+                    step_errors = item.get("step_errors") or {}
                     with ui.element("div").classes("w-1/12 flex justify-center"):
-                        step_badge(steps["merge"])
+                        step_badge(steps["merge"], step_errors.get("merge", ""))
                     with ui.element("div").classes("w-1/12 flex justify-center"):
-                        step_badge(steps["upload"])
+                        step_badge(steps["upload"], step_errors.get("upload", ""))
                     with ui.element("div").classes("w-1/12 flex justify-center"):
-                        step_badge(steps["wait"])
+                        step_badge(steps["wait"], step_errors.get("wait", ""))
                     with ui.element("div").classes("w-1/12 flex justify-center"):
-                        step_badge(steps["delete_back"])
+                        step_badge(steps["delete_back"], step_errors.get("delete_back", ""))
 
     def push_log(message: str, level: str = "info"):
         log_col = progress_refs["log"]
@@ -1051,6 +1055,8 @@ def create_delete_back_flow_page():
                         continue
 
                     item["steps"][step_key] = "processing"
+                    if item.get("step_errors"):
+                        item["step_errors"].pop(step_key, None)
                     save_state()
                     push_log(f"{item['name']} - {step_name}: đang xử lý", "info")
                     refresh_video_list()
@@ -1067,6 +1073,8 @@ def create_delete_back_flow_page():
                                 run_config,
                             )
                         item["steps"][step_key] = "successful"
+                        if item.get("step_errors"):
+                            item["step_errors"].pop(step_key, None)
                         save_state()
                         push_log(
                             f"{item['name']} - {step_name}: thành công",
@@ -1082,6 +1090,7 @@ def create_delete_back_flow_page():
                             save_state()
                             raise TaskStopped() from exc
                         item["steps"][step_key] = "error"
+                        item.setdefault("step_errors", {})[step_key] = str(exc)
                         failed = True
                         errors.append(f"{item['name']} [{step_name}]: {exc}")
                         save_state()

@@ -1464,6 +1464,122 @@ class SessionRetentionAndSyncTests(unittest.TestCase):
             finally:
                 store.conn.close()
 
+    def test_session_keeper_defaults_has_session_renew_now_and_empty_email_fallback(self):
+        import tempfile
+        from pathlib import Path
+        from src.channel_store import ChannelStore
+        from src.session_keeper import SessionKeeper
+
+        self.assertEqual(SessionKeeper.VISIT_INTERVAL, 480.0)
+        self.assertEqual(SessionKeeper.VISIT_SETTLE, 15.0)
+        self.assertEqual(SessionKeeper.POLL, 5.0)
+
+        cookies_v1 = [
+            {"name": "SID", "value": "sid-fallback-1234567890", "domain": ".youtube.com", "path": "/"},
+            {"name": "SAPISID", "value": "sap-f", "domain": ".youtube.com", "path": "/"},
+            {"name": "__Secure-1PSIDTS", "value": "ts-1", "domain": ".youtube.com", "path": "/", "expirationDate": 1800000000.0},
+        ]
+        cookies_v2 = [
+            {"name": "SID", "value": "sid-fallback-1234567890", "domain": ".youtube.com", "path": "/"},
+            {"name": "SAPISID", "value": "sap-f", "domain": ".youtube.com", "path": "/"},
+            {"name": "__Secure-1PSIDTS", "value": "ts-2", "domain": ".youtube.com", "path": "/", "expirationDate": 1900000000.0},
+        ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ChannelStore(Path(directory) / "channels.db")
+            keeper = SessionKeeper(store)
+            try:
+                store.init_db()
+                store.upsert_channel({"id": "UC_RN", "name": "RN", "cookies": cookies_v1})
+                driver = Mock()
+                driver.current_url = "https://studio.youtube.com/"
+                driver.get_cookies.return_value = cookies_v2
+
+                with patch("src.session_keeper.unregister_driver"):
+                    adopted = keeper.adopt("", driver, ["UC_RN"], cookies_v1)
+                self.assertTrue(adopted)
+                self.assertTrue(keeper.has_session("UC_RN"))
+                self.assertIn("sid:sid-fallback-123", keeper.emails()[0])
+
+                with patch("src.session_keeper.time.sleep"):
+                    self.assertTrue(keeper.renew_now("UC_RN"))
+                self.assertEqual(
+                    {c["name"]: c["value"] for c in store.get_channel("UC_RN")["cookies"]}["__Secure-1PSIDTS"],
+                    "ts-2",
+                )
+            finally:
+                keeper.close()
+                store.conn.close()
+
+    def test_keep_if_device_bound_detects_cdp_google_domain_psidrts(self):
+        from src.channel_scanner import ChannelFetcher
+
+        fetcher = ChannelFetcher()
+        driver = Mock()
+        driver.get_cookies.return_value = [
+            {"name": "SID", "value": "yt-sid", "domain": ".youtube.com", "path": "/"},
+            {"name": "SAPISID", "value": "yt-sap", "domain": ".youtube.com", "path": "/"},
+        ]
+        driver.execute_cdp_cmd.return_value = {
+            "cookies": [
+                {"name": "__Secure-1PSIDRTS", "value": "bound-token", "domain": ".google.com", "path": "/"}
+            ]
+        }
+        fetcher.driver = driver
+        with (
+            patch("src.channel_scanner.unregister_driver"),
+            patch("src.channel_scanner.session_keeper.adopt", return_value=True) as adopt,
+        ):
+            kept = fetcher._keep_if_device_bound("owner@example.com", ["UC_CDP"])
+
+        self.assertTrue(kept)
+        adopt.assert_called_once()
+        saved_cookies = adopt.call_args.args[3]
+        self.assertTrue(all(
+            str(c.get("domain") or "").lstrip(".").endswith("youtube.com")
+            for c in saved_cookies
+        ))
+        self.assertIsNone(fetcher.driver)
+
+    def test_mint_session_token_refreshes_on_401_with_kept_browser_ignoring_cooldown(self):
+        channel_id = "kept-browser-401-test"
+        self.addCleanup(IModule.invalidate_session_token_cache, channel_id)
+        module = IModule()
+        IModule._record_browser_refresh(channel_id)
+        old = SimpleNamespace(
+            id=channel_id, role="OWNER", delegated_session_id="del-1",
+            challenge="old-ch", botguardResponse="old-bg",
+            cookies=[{"name": "SAPISID", "value": "sap-1", "domain": ".youtube.com"}],
+            cookie_string=lambda: "SAPISID=sap-1",
+            studio_context={},
+            session_token="", session_token_updated_at=0,
+        )
+        fresh = SimpleNamespace(
+            id=channel_id, role="OWNER", delegated_session_id="del-1",
+            challenge="fresh-ch", botguardResponse="fresh-bg",
+            cookies=[{"name": "SAPISID", "value": "sap-2", "domain": ".youtube.com"}],
+            cookie_string=lambda: "SAPISID=sap-2",
+            studio_context={},
+            session_token="", session_token_updated_at=0,
+        )
+        responses = [
+            SimpleNamespace(status_code=200, json=lambda: {"ctx": "old-ctx"}),
+            SimpleNamespace(status_code=401, json=lambda: {"error": {"message": "unauthenticated"}}),
+            SimpleNamespace(status_code=200, json=lambda: {"ctx": "fresh-ctx"}),
+            SimpleNamespace(status_code=200, json=lambda: {"encodedReauthProofToken": "p", "sessionRiskCtx": "r"}),
+            SimpleNamespace(status_code=200, json=lambda: {"sessionToken": "tok-after-kept-refresh"}),
+        ]
+        with (
+            patch("src.session_keeper.session_keeper.has_session", return_value=True),
+            patch("src.module.base.post_with_stop", side_effect=responses),
+            patch("src.channel_refresh.refresh_challenge_and_botguard") as refresh,
+            patch("src.module.base.get_channels_info", return_value=fresh),
+        ):
+            token = module._get_session_token(old)
+
+        self.assertEqual(token, "tok-after-kept-refresh")
+        refresh.assert_called_once_with(channel_id)
+
 
 if __name__ == "__main__":
     unittest.main()

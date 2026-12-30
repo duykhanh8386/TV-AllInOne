@@ -243,7 +243,18 @@ class ChannelFetcher:
         except Exception as exc:
             logger.debug("Could not inspect cookies for DBSC check: {}", exc)
             return False
-        if not is_device_bound(raw_cookies):
+        all_cookies: list = []
+        execute_cdp_cmd = getattr(self.driver, "execute_cdp_cmd", None)
+        if callable(execute_cdp_cmd):
+            try:
+                cdp_result = execute_cdp_cmd("Network.getAllCookies", {})
+                if isinstance(cdp_result, dict):
+                    raw_all = cdp_result.get("cookies")
+                    if isinstance(raw_all, list):
+                        all_cookies = raw_all
+            except Exception as exc:
+                logger.debug("Could not inspect CDP cookies for DBSC check: {}", exc)
+        if not (is_device_bound(raw_cookies) or is_device_bound(all_cookies)):
             return False
         driver = self.driver
         self.driver = None

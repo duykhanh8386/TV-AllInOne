@@ -35,7 +35,7 @@ from web.theme import app_card, page_header, section_header, workflow_steps
 
 MAX_ACTIVE_VIDEOS = 5
 MAX_FFMPEG_JOBS = 5
-MAX_UPLOAD_JOBS = 5
+MAX_UPLOAD_JOBS = 2
 MAX_ADD_AUDIO_JOBS = 1
 YOUTUBE_PROCESSING_TIMEOUT_SECONDS = 1200
 YOUTUBE_PROCESSING_POLL_INTERVAL_SECONDS = 15
@@ -847,9 +847,12 @@ def create_add_audio_flow_page():
         else:
             deactivate_state_sync_timer()
 
-    def step_badge(status: str):
+    def step_badge(status: str, error_text: str = ""):
         icon, color, label = STEP_STYLE.get(status, STEP_STYLE["pending"])
-        with ui.row().classes(f"app-step-chip app-step-chip--{status} items-center justify-center gap-1 flex-nowrap"):
+        row = ui.row().classes(f"app-step-chip app-step-chip--{status} items-center justify-center gap-1 flex-nowrap")
+        if error_text and status in ("error", "unsuccessful"):
+            row.tooltip(error_text)
+        with row:
             ui.icon(icon).classes(f"text-sm shrink-0 {color}")
             ui.label(label).classes(f"text-xs font-medium whitespace-nowrap {color}")
     def refresh_video_list():
@@ -903,16 +906,17 @@ def create_add_audio_flow_page():
                                 ui.label("—").classes("text-label-m text-faint")
 
                         ui.label(item.get("music") or "—").classes("w-2/12 truncate text-label-m text-subtitle")
+                        step_errors = item.get("step_errors") or {}
                         with ui.element("div").classes("w-1/12 flex justify-center"):
-                            step_badge(steps["merge"])
+                            step_badge(steps["merge"], step_errors.get("merge", ""))
                         with ui.element("div").classes("w-1/12 flex justify-center"):
-                            step_badge(steps["upload"])
+                            step_badge(steps["upload"], step_errors.get("upload", ""))
                         with ui.element("div").classes("w-1/12 flex justify-center"):
-                            step_badge(steps["wait"])
+                            step_badge(steps["wait"], step_errors.get("wait", ""))
                         with ui.element("div").classes("w-1/12 flex justify-center"):
-                            step_badge(steps["add_audio"])
+                            step_badge(steps["add_audio"], step_errors.get("add_audio", ""))
                         with ui.element("div").classes("w-1/12 flex justify-center"):
-                            step_badge(steps["add_description"])
+                            step_badge(steps["add_description"], step_errors.get("add_description", ""))
 
         return safe_ui("refresh video list", render)
     async def step_merge(item, output_folder, musics, index, run_config):
@@ -1388,6 +1392,8 @@ def create_add_audio_flow_page():
                         continue
 
                     item["steps"][step_key] = "processing"
+                    if item.get("step_errors"):
+                        item["step_errors"].pop(step_key, None)
                     _persist_then_ui(
                         save_state,
                         [
@@ -1415,6 +1421,8 @@ def create_add_audio_flow_page():
                                 context.checkpoint()
                                 await step_fn(item, output_folder, musics, orig_index, run_config)
                         item["steps"][step_key] = "successful"
+                        if item.get("step_errors"):
+                            item["step_errors"].pop(step_key, None)
                         _persist_then_ui(
                             save_state,
                             [
@@ -1437,6 +1445,7 @@ def create_add_audio_flow_page():
                             item["steps"][step_key] = "stopped"
                             raise TaskStopped() from exc
                         item["steps"][step_key] = "unsuccessful"
+                        item.setdefault("step_errors", {})[step_key] = str(exc)
                         failed = True
                         errors.append(f"{item['name']} [{step_name}]: {exc}")
                         _persist_then_ui(

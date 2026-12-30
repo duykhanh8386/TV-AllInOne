@@ -32,7 +32,7 @@ from src.task_runtime import unregister_driver, wait_interruptibly
 from src.youtube_auth import generate_sapisidhash
 
 
-_STUDIO_REDIRECT_SETTLE_SECONDS = 8.0
+_STUDIO_REDIRECT_SETTLE_SECONDS = 15.0
 _STUDIO_REDIRECT_POLL_SECONDS = 0.4
 
 

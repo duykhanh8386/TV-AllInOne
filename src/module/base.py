@@ -953,14 +953,24 @@ class IModule(ABC):
                 break
             except YouTubeRequestError as exc:
                 # Refresh one time for malformed/expired attestation state.
-                # Allow HTTP 403 on att/esr (expired BotGuard proof) while
-                # keeping reauth permission errors unretried.
-                can_refresh = exc.status_code in {None, 400} or (
-                    stage == "attestation" and exc.status_code == 403
+                # Allow HTTP 403 on att/esr (expired BotGuard proof) and allow
+                # reusing a live SessionKeeper Chrome on HTTP 401/403 while
+                # keeping reauth permission errors without a kept browser unretried.
+                has_kept_browser = False
+                try:
+                    from src.session_keeper import session_keeper
+
+                    has_kept_browser = bool(session_keeper.has_session(channel_id))
+                except Exception:
+                    has_kept_browser = False
+                can_refresh = (
+                    exc.status_code in {None, 400}
+                    or (stage == "attestation" and exc.status_code == 403)
+                    or (has_kept_browser and exc.status_code in {401, 403})
                 )
                 if attempt or not can_refresh:
                     raise
-                if not self._can_run_browser_refresh(channel_id):
+                if not has_kept_browser and not self._can_run_browser_refresh(channel_id):
                     logger.warning(
                         "Skipping headless Chrome refresh for channel={} (cooldown {}s active)",
                         channel_id,
@@ -968,7 +978,8 @@ class IModule(ABC):
                     )
                     raise
                 logger.warning("Refreshing Studio authentication after a rejected token request: channel={} stage={} HTTP={}", channel_id, stage, exc.status_code)
-                self._record_browser_refresh(channel_id)
+                if not has_kept_browser:
+                    self._record_browser_refresh(channel_id)
                 from src.channel_refresh import refresh_challenge_and_botguard
                 try:
                     refresh_challenge_and_botguard(channel_id)
